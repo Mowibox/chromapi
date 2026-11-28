@@ -1,5 +1,6 @@
 // Let the chromapi@ service power off and restart the Pi (the page's power button, the controller's START held, the
 // empty battery), without a password. Only outside a login session: the service, not an SSH shell of the same user.
+// And start chromapi-system.service after `chromapi update` (it checks the release's signature itself).
 // Installed as /etc/polkit-1/rules.d/50-chromapi-power.rules, for the users of the 'chromapi' group:
 //   sudo groupadd -f chromapi && sudo usermod -aG chromapi $USER
 polkit.addRule(function (action, subject) {
@@ -10,6 +11,10 @@ polkit.addRule(function (action, subject) {
         "org.freedesktop.login1.reboot-ignore-inhibit",
     ];
     if (power.indexOf(action.id) >= 0 && subject.isInGroup("chromapi") && !subject.session) {
+        return polkit.Result.YES;
+    }
+    if (action.id == "org.freedesktop.systemd1.manage-units" && action.lookup("unit") == "chromapi-system.service"
+        && action.lookup("verb") == "start" && subject.isInGroup("chromapi")) {
         return polkit.Result.YES;
     }
 });
