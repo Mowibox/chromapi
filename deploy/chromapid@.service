@@ -1,0 +1,30 @@
+# chromapid, the Chromapi daemon: owns the robot and its control loop (src/chromapi/chromapid.py), lying down at boot.
+# Installed as /etc/systemd/system/chromapid@.service, then, for the user chromapi is installed for:
+#   sudo systemctl enable --now chromapid@$USER
+# Logs: journalctl -u chromapid@$USER -f
+[Unit]
+Description=Chromapi daemon: the robot (as %i)
+After=sound.target bluetooth.target chromapi-audio-keepalive.service
+
+[Service]
+# %i: the name after the @, so that the service finds that user's chromapi install, groups and calibration.
+User=%i
+# '+': as root. The CPU is used at full speed.
+ExecStartPre=+/bin/sh -c 'for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$g"; done'
+# After `chromapi update`: back to the previous version if the new one fails to start ('-': never blocks the start).
+ExecStartPre=-/usr/local/sbin/chromapi-update-guard
+# The guard may reinstall the previous version with pip
+TimeoutStartSec=300
+ExecStart=/usr/bin/python3 -m chromapi.chromapid
+# Ctrl-C, not SIGTERM: Chromapi lies down and its servos are released before chromapid exits.
+KillSignal=SIGINT
+TimeoutStopSec=15
+# Stopped by a crash (not by systemctl stop nor the page's power button): the ring turns red.
+ExecStopPost=/bin/sh -c '[ "$SERVICE_RESULT" = success ] || exec /usr/bin/python3 -m chromapi led error'
+Restart=on-failure
+RestartSec=5
+# The control loop asks for a real-time priority (chromapi.CONTROL_LOOP_RT_PRIORITY).
+LimitRTPRIO=20
+
+[Install]
+WantedBy=multi-user.target

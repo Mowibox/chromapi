@@ -77,6 +77,7 @@ Discord = "https://discord.gg/SUQTs6QV3M"
 
 [project.scripts]
 chromapi = "chromapi.cli:main"
+chromapid = "chromapi.chromapid:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

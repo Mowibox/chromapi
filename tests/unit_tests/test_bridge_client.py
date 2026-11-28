@@ -62,6 +62,12 @@ def _snapshot_payload(seq=0, t_us=1000, gyro_corr=(0, 0, 0), servo_current=(0,) 
     )
 
 
+@pytest.fixture(autouse=True)
+def no_chromapid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests open a fake port: never borrow the real one from a chromapid of this machine."""
+    monkeypatch.setattr("chromapi.hardware.motherboard_bridge.OWNS_PORT", True)
+
+
 @pytest.fixture
 def mock_serial(monkeypatch: pytest.MonkeyPatch) -> DummySerial:
     """Intercepts serial.Serial instantiation and injects DummySerial."""

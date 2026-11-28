@@ -3,9 +3,7 @@
 
 Usage::
 
-    python examples/walk.py                    # on the robot
-    python examples/walk.py --sim              # in MuJoCo
-    python examples/walk.py --sim --follow     # in MuJoCo, the camera following Chromapi
+    python examples/walk.py                    # the simulation if open (chromapi sim), else the robot
     python examples/walk.py --pattern crawl    # slower, statically stable gait
 """
 
@@ -18,16 +16,13 @@ from chromapi.chromapi import AUDIO_DIR, IDLE_LED_RGB, Chromapi
 def main() -> None:
     """Stand up, walk a short there-and-back sequence, lie down."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--sim", action="store_true", help="run in MuJoCo instead of on the robot")
-    parser.add_argument("--follow", action="store_true", help="in MuJoCo, the camera follows the robot")
     parser.add_argument("--pattern", choices=["trot", "crawl"], default="trot", help="gait pattern")
     args = parser.parse_args()
 
-    with Chromapi(backend="mujoco" if args.sim else "hardware", launch_viewer=args.sim, follow_robot=args.follow) as robot:
+    with Chromapi() as robot:
         robot.wake_up(wait=True)
         start_yaw = robot.get_imu_yaw()  # [rad]
-        if not args.sim:
-            robot.set_led_all(*IDLE_LED_RGB)
+        robot.set_led_all(*IDLE_LED_RGB)
         robot.play_sound(AUDIO_DIR / "squeak.wav")
 
         for distance in (0.3, -0.3):  # [m] forward, then back
@@ -40,8 +35,7 @@ def main() -> None:
         robot.turn(-math.degrees(drift), pattern=args.pattern)
         robot.stop_walk(wait=True)  # the feet settle on the stance footprint
 
-        if not args.sim:
-            robot.set_led_all(0, 0, 0)
+        robot.set_led_all(0, 0, 0)
         robot.rest()
 
 

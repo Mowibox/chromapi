@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Before the speaker keep-alive, as root. Installed as /usr/local/sbin/chromapi-audio-check.
-# Ihe sound card comes up broken at boot: this script re-bind the codec,then the card.
+# The sound card sometimes comes up broken at boot: this script re-binds the codec, then the card.
 CARD=sndrpigooglevoi
 DRIVERS=/sys/bus/platform/drivers
 

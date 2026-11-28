@@ -60,20 +60,15 @@ uv sync --all-extras    # or: pip install -e ".[all]"
 ```python
 from chromapi.chromapi import Chromapi
 
-with Chromapi(backend="mujoco", launch_viewer=True) as robot:
+with Chromapi(sim=True) as robot:  # starts the simulation if none runs
     robot.wake_up(wait=True)
     robot.walk_distance(0.3)  # [m]
     robot.rest()
 ```
 
-More demos are in [`examples/`](https://github.com/Mowibox/chromapi/tree/main/examples). Each example runs on the robot, or in MuJoCo with `--sim`.
+`Chromapi()` drives the simulation open on your PC (`chromapi sim`), else the robot on your network: the same script runs on both.
 
-To keep a Chromapi simulation open between runs of your script, start the simulation window on its own, then use `backend="sim-server"`:
-
-```bash
-chromapi sim              # In a terminal: launches the simulation and its window (--headless: no window)
-python my_script.py       # In another terminal: Chromapi(backend="sim-server")
-```
+More demos are in [`examples/`](https://github.com/Mowibox/chromapi/tree/main/examples) (run `chromapi sim` first to stay in simulation).
 
 ### On the real robot
 
@@ -85,15 +80,14 @@ chromapi calibrate servos --all   # find each servo's center from its mechanical
 chromapi calibrate imu            # measure the IMU board tilt, robot still on a level floor
 chromapi health                   # what is wrong with the robot, and what to do about it
 chromapi version                  # SDK, firmware and bridge protocol versions
-chromapi flash                    # update the motherboard firmware (lay the robot down first)
+chromapi update                   # install the latest signed release of the SDK, then restart Chromapi
+chromapi flash                    # flash the motherboard firmware (lay the robot down first)
 chromapi report                   # support report to attach to a message on Discord
 ```
 
 `chromapi --help` lists every command (`python -m chromapi` works too).
 
-`chromapi run` starts the robot and its web app, at `https://<robot-name>.local:5000` (or `https://<robot-ip>:5000`) from a phone or a PC on the same network. With `chromapi run --sim`, it runs on your PC at `https://localhost:5000`.
-
-The same code then runs on the robot with `Chromapi(backend="hardware")`, which talks to the motherboard over UART.
+At boot, `chromapid` (the daemon that owns the robot) and `chromapi run` (the web app, at `https://<robot-name>.local:5000`) start. Your scripts run with the app on, from the robot or a PC of its network; the page's **Rest** takes Chromapi back. `chromapi run --sim` serves the web app on your PC, on the simulation.
 
 ## Project overview
 

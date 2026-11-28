@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Who may use the web app: an access code chosen by the first visitor, and the HTTPS certificate.
+"""Who may use the web app: an access code chosen by the first visitor; the HTTPS certificate, http:// redirected.
 
 Usage::
 
@@ -12,8 +12,10 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -156,6 +158,48 @@ def tls_certificate(directory: Path = TLS_DIR) -> Optional[Tuple[str, str]]:
     key.chmod(0o600)
     logger.info("HTTPS certificate created for %s.local", host)
     return str(cert), str(key)
+
+
+PLAIN_HTTP_WAIT_S = 2.0  # [s] for a new connection's first bytes (a browser sends them at once)
+_HOST = re.compile(r"[A-Za-z0-9.:\[\]-]+")  # what may go back in the Location header
+
+
+class RedirectingContext(ssl.SSLContext):
+    """TLS for the web app; plain ``http://`` on its port gets a 301 to ``https://`` (first byte peeked)."""
+
+    def wrap_socket(self, sock: Any, *args: Any, **kwargs: Any) -> Any:
+        """The listening socket as usual; an accepted one: TLS, or the redirect."""
+        if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
+            return super().wrap_socket(sock, *args, **kwargs)
+        sock.settimeout(PLAIN_HTTP_WAIT_S)
+        try:
+            first = sock.recv(1, socket.MSG_PEEK)
+            if first == b"\x16":
+                sock.settimeout(None)
+                return super().wrap_socket(sock, *args, **kwargs)
+            _redirect(sock)
+        except OSError:
+            pass
+        sock.close()
+        raise ssl.SSLError("plain HTTP: redirected to https://")
+
+
+def _redirect(sock: socket.socket) -> None:
+    head = sock.recv(4096).decode("latin-1").split("\r\n")
+    target = head[0].split(" ")[1] if len(head[0].split(" ")) == 3 else "/"
+    host = next((line.split(":", 1)[1].strip() for line in head[1:] if line.lower().startswith("host:")), "")
+    if not _HOST.fullmatch(host) or not target.startswith("/") or not target.isprintable():
+        sock.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        return
+    sock.sendall(f"HTTP/1.1 301 Moved Permanently\r\nLocation: https://{host}{target}\r\nConnection: close\r\n"
+                 "Content-Length: 0\r\n\r\n".encode("latin-1"))
+
+
+def tls_context(certificate: Tuple[str, str]) -> ssl.SSLContext:
+    """The web app's TLS context: this robot's certificate, and plain ``http://`` redirected."""
+    context = RedirectingContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(*certificate)
+    return context
 
 
 def reset_main() -> int:

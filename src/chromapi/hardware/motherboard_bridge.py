@@ -24,6 +24,8 @@ _HOT_PATH_TIMEOUT_S = 0.05  # [s]
 _READ_POLL_S = 0.002  # [s]
 # The STM32 releases the servos without a valid frame (60 s); one ping per second stays far within it
 _LINK_KEEPALIVE_S = 1.0  # [s]
+# Servo replies get lost as the +5 V load grows (CPU, LED ring): the STM32 answers ERROR, the write went through
+_SERVO_REG_ATTEMPTS = 3
 
 # seq, t_us, cycle_us, power, 12 x servo (pos, speed, load, temp, volt, current),
 # imu acc/gyro/gyro_corr/quat, switches, servo fresh mask
@@ -72,6 +74,10 @@ class LedTarget(IntEnum):
 
 LED_RING_COUNT = 18
 
+#: True in chromapid only: any other program borrows the port from it (chromapi.client.borrow_port)
+OWNS_PORT = False
+
+
 class BridgeClient:
     """Client class to interact with the STM32 Chromapi Motherboard."""
 
@@ -94,22 +100,41 @@ class BridgeClient:
         # One frame exchange at a time: Chromapi's control loop and the caller's thread (wake_up,
         # rest, LEDs) share this port, and interleaved writes or RX parsing corrupt frames.
         self._io_lock = threading.Lock()
+        self._lent: Any = None  # chromapid's connection while it lends the port to this program
 
     def connect(self) -> bool:
-        """Attempt to open the serial port connection."""
+        """Attempt to open the serial port connection (borrowed from chromapid if it runs: RuntimeError if standing)."""
+        if not OWNS_PORT and self._lent is None:
+            from chromapi.client import (
+                borrow_port,  # chromapi.client imports this module
+            )
+
+            self._lent = borrow_port()
+            if self._lent is not None:
+                self.logger.info("Serial port borrowed from chromapid until this program closes it")
         try:
-            self.serial = serial.Serial(self.port, self.baudrate, timeout=_READ_POLL_S)
+            # Exclusive (flock): a second program gets an error instead of corrupting the frames
+            self.serial = serial.Serial(self.port, self.baudrate, timeout=_READ_POLL_S, exclusive=True)
             self.serial.reset_input_buffer()
             self.logger.info(f"Connected to bridge on {self.port} at {self.baudrate} baud.")
             return True
         except serial.SerialException as e:
             self.logger.error(f"Failed to open serial port: {e}")
+            self._give_back()
             return False
 
     def close(self) -> None:
-        """Close the serial port connection safely."""
+        """Close the serial port connection safely (and give it back to chromapid)."""
         if self.serial and self.serial.is_open:
             self.serial.close()
+        self._give_back()
+
+    def _give_back(self) -> None:
+        if self._lent is not None:
+            from chromapi.client import give_back_port
+
+            lent, self._lent = self._lent, None
+            give_back_port(lent)
 
     def _send_frame(self, cmd: int, payload: bytes = b'') -> None:
         """Wrap and send a command frame over UART."""
@@ -320,10 +345,23 @@ class BridgeClient:
         """Change the ID of a Feetech servomotor."""
         return self._ack(Command.SET_SERVO_ID, bytes([old_id & 0xFF, new_id & 0xFF]))
 
+    def _servo_reg(self, cmd: Command, payload: bytes, want: Tuple[int, ...]) -> Optional[Tuple[int, bytes]]:
+        """A servo register access, retried while the STM32 answers ERROR (reply lost on the servo bus).
+
+        Not on a timeout: the STM32 itself is silent then, and each attempt would wait ``self.timeout``.
+        """
+        reply = None
+        for _ in range(_SERVO_REG_ATTEMPTS):
+            reply = self._transact(cmd, payload, want)
+            if reply is None or reply[0] != Response.ERROR:
+                break
+        return reply
+
     def write_servo_register(self, servo_id: int, reg: int, size: int, value: int) -> bool:
         """Write 1 or 2 bytes to a specific Feetech register via the STM32 bridge."""
         payload = bytes([servo_id & 0xFF, reg & 0xFF, size & 0xFF, value & 0xFF, (value >> 8) & 0xFF])
-        return self._ack(Command.WRITE_SERVO_REGISTER, payload)
+        reply = self._servo_reg(Command.WRITE_SERVO_REGISTER, payload, (Response.OK,))
+        return reply is not None and reply[0] == Response.OK
 
     def get_version(self) -> Optional[Tuple[int, Tuple[int, int, int]]]:
         """Return ``(protocol, (major, minor, patch))`` of the firmware, or None.
@@ -338,8 +376,8 @@ class BridgeClient:
 
     def read_servo_register(self, servo_id: int, reg: int, size: int) -> Optional[int]:
         """Read 1 or 2 bytes from a specific Feetech register."""
-        reply = self._transact(Command.READ_SERVO_REGISTER, bytes([servo_id & 0xFF, reg & 0xFF, size & 0xFF]),
-                               want=(Response.SERVO_REG_VALUE,))
+        reply = self._servo_reg(Command.READ_SERVO_REGISTER, bytes([servo_id & 0xFF, reg & 0xFF, size & 0xFF]),
+                                (Response.SERVO_REG_VALUE,))
         if reply is None or reply[0] != Response.SERVO_REG_VALUE or len(reply[1]) != size or size not in (1, 2):
             return None
         return int.from_bytes(reply[1], 'little')

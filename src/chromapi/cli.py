@@ -4,6 +4,7 @@
 Usage::
 
     chromapi run
+    chromapi sim
     chromapi version
     chromapi calibrate servos --all
     chromapi calibrate imu --dry-run
@@ -40,10 +41,11 @@ TOOLS: Dict[str, Any] = {
     "motors": {
         "setup": ("chromapi.utils.setup_motors:main", "set each servo's ID and registers (--all: the 12 already assembled)"),
     },
-    "run": ("chromapi.web.app:main", "start Chromapi and its web app (https://<robot-ip>:5000)"),
-    "sim": ("chromapi.utils.sim_server:main", "run the MuJoCo simulation on its own: scripts use Chromapi(backend=\"sim-server\")"),
+    "run": ("chromapi.web.app:main", "start Chromapi's web app (https://<robot-ip>:5000)"),
+    "sim": ("chromapi.chromapid:sim_main", "the simulation on this computer: scripts drive it with `with Chromapi() as robot:`"),
     "health": ("chromapi.utils.health:main", "what is wrong with Chromapi, and what to do about it"),
     "flash": ("chromapi.utils.flash:main", "update the motherboard firmware (STM32)"),
+    "update": ("chromapi.utils.update:main", "update the SDK to its latest signed release (then: chromapi flash)"),
     "report": ("chromapi.utils.report:main", "write a support report to post on Discord"),
 }
 
@@ -70,10 +72,20 @@ def version(port: str) -> int:
     return 0
 
 
+#: Tools that open the serial port: lent by chromapid for their whole run (a calibration opens it several times)
+PORT_TOOLS = ("chromapi calibrate", "chromapi motors", "chromapi flash", "chromapi health")
+
+
 def _run_tool(name: str, target: str, args: List[str]) -> None:
     """Run a tool's own CLI on ``args``, under its ``chromapi ...`` name."""
     module, function = target.split(":")
     sys.argv = [name, *args]  # the tool parses sys.argv itself
+    if name.startswith(PORT_TOOLS) and not {"-h", "--help"} & set(args):
+        from chromapi.client import port_handover
+
+        with port_handover():
+            code = getattr(importlib.import_module(module), function)()
+        sys.exit(code)
     sys.exit(getattr(importlib.import_module(module), function)())
 
 
@@ -98,7 +110,11 @@ def main(argv: Optional[List[str]] = None) -> None:
     if args.command == "version":
         if tool_args:
             parser.error(f"unrecognized arguments: {' '.join(tool_args)}")
-        sys.exit(version(args.port))
+        from chromapi.client import port_handover
+
+        with port_handover():
+            code = version(args.port)
+        sys.exit(code)
     _run_tool(args.name, args.target, tool_args)
 
 

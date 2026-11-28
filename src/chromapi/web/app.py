@@ -1,25 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Chromapi web app: drive Chromapi from a phone or a PC browser, watch its state, look after it.
+"""Chromapi web app: drive Chromapi from a browser, watch its state, look after it.
 
-Chromapi only moves on "Wake up"; the page sends intentions, never joint angles, and its sticks centre after
-:data:`INPUT_TIMEOUT_S` of silence.
+chromapid owns the robot: this app relays the page's intentions and adds its own side (camera, Wi-Fi, updates,
+report, power), which keeps working while chromapid is down.
 
 Usage::
 
-    chromapi run                      # on the robot
-    chromapi run --sim                # on a PC, in simulation (MuJoCo)
+    chromapi run          # on the robot (service chromapi@<user>)
+    chromapi run --sim    # on a PC, with the simulation
 """
 
 import argparse
 import functools
-import getpass
 import io
 import json
 import logging
-import math
-import os
-import queue
-import signal
 import socket
 import subprocess
 import sys
@@ -27,86 +22,40 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 from flask import Flask, Response, request, send_file, send_from_directory, session
 from flask_socketio import SocketIO
 
-from chromapi.chromapi import (
-    AUDIO_DIR,
-    IDLE_LED_RGB,
-    Chromapi,
-    HardwareBackend,
-    load_config,
-    sdk_version,
-)
-from chromapi.estimation.attitude import tilt
+from chromapi.chromapi import AUDIO_DIR, load_config, sdk_version
+from chromapi.chromapid import LOCAL, Address
+from chromapi.client import RemoteChromapi
 from chromapi.hardware import fan as fan_service
-from chromapi.hardware.battery import CRITICAL, EMPTY, LOW, OK
-from chromapi.input.gamepad import GamepadInput
-from chromapi.locomotion.balance import BalanceMove
-from chromapi.locomotion.gait import WALK_POSTURE
-from chromapi.locomotion.recorded_move import (
-    EMOTE_MAX_TILT_DEG,
-    RecordedLegMove,
-    RecordedMove,
-    RecordedMoves,
-)
 from chromapi.media import led
-from chromapi.utils.flash import shipped_version, update_available
+from chromapi.teleop import POWER_COMMANDS, SERVO_SETUP
+from chromapi.utils import update as sdk_update
+from chromapi.utils.flash import shipped_version
 from chromapi.utils.report import write_report
-from chromapi.web.access import MIN_CODE_LENGTH, Access, tls_certificate
+from chromapi.web.access import MIN_CODE_LENGTH, Access, tls_certificate, tls_context
+from chromapi.web.wifi import Wifi, WifiError
 
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-INPUT_TIMEOUT_S = 0.4  # [s]
-JOYSTICK_DEADZONE = 0.12
-NOMINAL_LINEAR_MPS = 0.12  # [m.s⁻¹] at 100 %
-MAX_SPEED_SCALE = 2.0
-LOW_BATTERY_SPEED_SCALE = 1.0  # speed cap when the battery is low
-MIN_SPEED_SCALE = 0.25
-BATTERY_MOODS: Dict[Optional[str], str] = {LOW: "tired", CRITICAL: "alert"}
-_LEVEL_RANK: Dict[Optional[str], int] = {None: 0, OK: 0, LOW: 1, CRITICAL: 2, EMPTY: 3}
-MAX_ANGULAR_RAD_S = math.radians(40.0)  # [rad.s⁻¹]
-MAX_LEAN_RAD = math.radians(6.0)  # [rad] at full stick
-MAX_LEAN_SHIFT_M = 0.03  # [m] at full stick
-HEIGHT_RANGE_M = (-0.04, 0.02)  # [m]
-TICK_S = 0.02  # [s] teleop loop
-# Gamepad: DualShock-like raw joystick numbers (``jstest /dev/input/js0``)
-PAD_DEVICE = "/dev/input/js0"
-PAD_CROSS, PAD_CIRCLE, PAD_TRIANGLE, PAD_SQUARE = "0", "1", "2", "3"
-PAD_L1, PAD_L2, PAD_R2, PAD_SHARE, PAD_START, PAD_L3, PAD_R3 = "4", "6", "7", "8", "9", "11", "12"
-PAD_IDLE_S = 1.0  # [s] at rest this long, the gamepad hands the sticks back to the page
-PAD_RETRY_S = 2.0  # [s] how often to look for a gamepad
-PAD_SHUTDOWN_HOLD_S = 3.0  # [s] START held
-PAD_HEIGHT_RATE_MPS = 0.02  # [m.s⁻¹] D-pad up/down held
-PAD_SPEED_STEP = 0.25  # per D-pad press
-PAD_TILT_FULL_RAD = math.radians(30.0)  # [rad] controller tilt for a full lean
-PAD_TILT_SIGNS = (1.0, -1.0)  # (forward, right)
-PAD_FLASH_S = led.BATTERY_FLASH_S  # [s] battery or mood shown on the light bar
-PAD_BATTERY_LOW_PERCENT = 20
-PAD_BATTERY_CHECK_S = 10.0  # [s]
 TELEMETRY_PERIOD_S = 0.2  # [s]
-STATE_STALE_S = 1.0  # [s]
-RECONNECT_S = 5.0  # [s]
-HELD_LOAD = 30.0  # [0.1 % rated torque] above it at start-up, the firmware still holds the robot up
-EMPTY_SHUTDOWN_S = 10.0  # [s] at 0 %, time to lie down before powering the Pi off
-MAINTENANCE = {
-    "calibrate_imu": (["calibrate", "imu"], "Calibrating the IMU: keep Chromapi still on a level floor"),
-    "calibrate_servos": (["calibrate", "servos", "--all", "--yes"], "Calibrating the servos: keep the legs clear"),
-    "update_firmware": (["flash", "--yes"], "Updating the firmware: do not switch the robot off"),
-    "pair_gamepad": (["gamepad", "pair"], "Pairing: hold the controller's pair button until its light flashes fast"),
-}
-# New servos come with ID 1: set them up from the highest ID down
-SERVO_SETUP = sorted(load_config()["servos"]["id_map"].items(), key=lambda joint_id: -joint_id[1])
-MAINTENANCE.update({f"setup_servo_{i}": (["motors", "setup", "--id", str(i)], f"Setting up servo {i} ({joint})")
-                    for joint, i in SERVO_SETUP})
-MAINTENANCE_TIMEOUT_S = 15 * 60  # [s]
-MAINTENANCE_CANCEL_S = 5.0  # [s] then killed
-UNCANCELLABLE = {"update_firmware"}  # stopped mid-flash, the board stays in reset
-POWER_COMMANDS = {"shutdown": "poweroff", "reboot": "reboot", "quit": None}  # page action -> systemctl command
+RECONNECT_S = 2.0  # [s] chromapid down: tried again this often
+NOTE_S = 5.0  # [s] a message of the web app's own, shown as the status
+UPDATE_JOB = (["update", "--yes"], "Updating Chromapi: do not switch the robot off")
+UPDATE_TIMEOUT_S = 15 * 60  # [s]
+UPDATE_CHECK_S = 6 * 3600.0  # [s] latest signed release
+UPDATE_CONFIRM_S = 20.0  # [s] chromapid answering this long after an update: it is kept
+WIFI_REFRESH_S = 5.0  # [s] which network the robot is on, for the page
+# [s] video unacknowledged this long: the page is gone (Wi-Fi changed), its stream ends
+STREAM_DEAD_S = 15.0
+# [s] Socket.IO pings: a page gone without closing frees the pilot role after ~20 s (defaults: 25 + 20)
+SOCKET_PING_INTERVAL_S = 10
+SOCKET_PING_TIMEOUT_S = 10
 # Talkie-walkie
 TALK_RATE = 16000  # [Hz]
 TALK_IDLE_S = 0.5  # [s]
@@ -116,276 +65,68 @@ RECORDING_SUFFIXES = ("_photo.jpg", "_camera.avi")
 OPEN_ENDPOINTS = {"index", "favicon", "static", "auth_state", "auth_setup", "auth_login"}
 SESSION_LIFETIME_S = 365 * 24 * 3600  # [s]
 CODE_CHECK_S = 1.0  # [s] a new access code closes the open connections within this
-GREETING_SOUND = AUDIO_DIR / "greeting.wav"
-DATASET_MOOD = "happy"  # ring and sound of a dataset move that names no (known) mood
 FAVICON = AUDIO_DIR.parent / "favicon.ico"
+DAEMON_DOWN_STATUS = "Chromapi is starting, or stopped on an error: Wi-Fi, update, report and power still work"
 
 
-def _in_circle(x: float, y: float) -> Tuple[float, float]:
-    """Clamp a stick to the unit circle."""
-    norm = math.hypot(x, y)
-    return (x / norm, y / norm) if norm > 1.0 else (x, y)
+class RobotLink:
+    """The daemon seen from the web app: its calls for the page (:data:`chromapi.teleop.APP_CALLS`), None while down."""
 
-
-class WebInput:
-    """Latest sticks from the page, centred when the page goes silent."""
-
-    def __init__(self) -> None:
-        """Sticks centred, no message yet."""
+    def __init__(self, address: Address) -> None:
+        """Nothing opened yet: the first call connects (and again every RECONNECT_S while chromapid is down)."""
+        self._robot = RemoteChromapi(address=address)
         self._lock = threading.Lock()
-        self._axes: Dict[str, float] = {}
-        self._last_s = float("-inf")  # [s]
-
-    def set_axes(self, axes: Dict[str, Any]) -> None:
-        """Store ``lx``, ``ly``, ``rx``, ``ry`` in [-1, 1] (y up-positive), with a deadzone."""
-        clean = {}
-        for key in ("lx", "ly", "rx", "ry"):
-            value = min(max(float(axes.get(key, 0.0)), -1.0), 1.0)
-            clean[key] = 0.0 if abs(value) < JOYSTICK_DEADZONE else value
-        with self._lock:
-            self._axes, self._last_s = clean, time.monotonic()
-
-    def release(self) -> None:
-        """Centre the sticks now (last page disconnected)."""
-        with self._lock:
-            self._axes = {}
-
-    def read(self) -> Dict[str, float]:
-        """The sticks, all zero if the page has been silent for :data:`INPUT_TIMEOUT_S`."""
-        with self._lock:
-            if time.monotonic() - self._last_s >= INPUT_TIMEOUT_S:
-                self._axes = {}
-            return {key: self._axes.get(key, 0.0) for key in ("lx", "ly", "rx", "ry")}
-
-
-class GamepadControl:
-    """The gamepad, driving the same :class:`Teleop` as the page; it takes over while moved."""
-
-    def __init__(self, device: str = PAD_DEVICE, open_pad: Callable[[str], Any] = GamepadInput) -> None:
-        """Nothing opened yet: :meth:`poll` looks for the device every :data:`PAD_RETRY_S`."""
-        self.device, self._open = device, open_pad
-        self._pad: Any = None
-        self._next_try = float("-inf")  # [s]
-        self._failures = 0  # opening attempts failed in a row
-        self._held_before: Optional[Set[str]] = None
-        self._polled = float("-inf")  # [s] last poll
-        self._shutdown_since: Optional[float] = None  # [s] START held since; -inf once the shutdown is asked
-        self._last_active = float("-inf")  # [s]
-        self.sticks = dict.fromkeys(("lx", "ly", "rx", "ry"), 0.0)
-        self.mood = 0  # index in led.MOODS, chosen with L2/R2
-        self.tilt_lean = False  # Settings: in Lean mode, the controller's tilt leans the robot too
-        self._tilt_zero: Optional[Tuple[float, float]] = None  # [rad] the controller's pose when tilting started
-        self._color: Optional[Tuple[int, int, int]] = None  # last light bar colour sent
-        self._flash: Tuple[Tuple[int, int, int], float] = (IDLE_LED_RGB, float("-inf"))  # (colour, until [s])
-        self.battery: Optional[Tuple[int, bool]] = None  # (percent, charging) of the controller
-        self._battery_next = float("-inf")  # [s]
-        self._battery_warned = False
+        self._next_try = 0.0  # [s]
 
     @property
-    def connected(self) -> bool:
-        """A gamepad is open and still there."""
-        return self._pad is not None and self._pad.connected
+    def up(self) -> bool:
+        """The daemon answers."""
+        return self._robot.is_connected
 
-    def active(self, now: float) -> bool:
-        """The gamepad moved within :data:`PAD_IDLE_S`: it drives, the page's sticks wait."""
-        return self.connected and now - self._last_active < PAD_IDLE_S
-
-    def rumble(self, pulses: int) -> None:
-        """Buzz the controller, if there is one."""
-        if self.connected:
-            self._pad.rumble(pulses)
-
-    def close(self) -> None:
-        """The app stops: the light bar gets its own colour back."""
-        if self._pad is not None:
-            self._pad.stop()
-            self._pad = None
-
-    def _reconnect(self, now: float) -> bool:
-        if self.connected:
-            return True
-        self.close()
-        self.sticks = dict.fromkeys(self.sticks, 0.0)
-        self._held_before, self._shutdown_since, self._tilt_zero, self._color = None, None, None, None
-        self.battery, self._battery_next, self._battery_warned = None, float("-inf"), False
-        if now < self._next_try or not os.path.exists(self.device):
-            return False
-        self._next_try = now + PAD_RETRY_S
-        pad = self._open(self.device)
+    def call(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        """``name`` of chromapid's web app side; None while chromapid is down."""
+        if not self._robot.is_connected:
+            with self._lock:
+                if not self._robot.is_connected:
+                    now = time.monotonic()
+                    if now < self._next_try:
+                        return None
+                    self._next_try = now + RECONNECT_S
+                    try:
+                        self._robot.connect()
+                    except RuntimeError:
+                        return None
+                    logger.info("chromapid answers")
         try:
-            pad.start()
-        except OSError as exc:
-            self._failures += 1  # a just-paired pad fails once, before udev sets js0's group
-            if self._failures == 2:
-                logger.warning("Gamepad: %s", exc)
-            return False
-        logger.info("Gamepad connected on %s", self.device)
-        self._pad, self._failures = pad, 0
-        return True
-
-    def poll(self, teleop: "Teleop", now: float) -> None:
-        """Read the gamepad: sticks for :meth:`Teleop._drive`, buttons as the page's actions."""
-        if not self._reconnect(now):
-            return
-        user = self._pad.read()
-        self.sticks = {"lx": user.lateral, "ly": user.forward, "rx": -user.turn, "ry": user.vertical}
-        self._pad.motion = self.tilt_lean and teleop.mode == "lean"
-        if self._pad.motion:
-            self._tilt_sticks()
-        else:
-            self._tilt_zero = None
-        held = set(user.held)
-        if held or any(self.sticks.values()):
-            self._last_active = now
-        # The D-pad only reports held directions: a press is a new one
-        before = held if self._held_before is None else self._held_before
-        self._held_before = held
-        for button in sorted(set(user.pressed) | (held - before)):
-            self._press(button, teleop, now)
-        self._hold_to_shutdown(held, teleop, now)
-        dt, self._polled = min(now - self._polled, 2 * TICK_S), now  # [s]
-        rise = ("dpad_up" in held) - ("dpad_down" in held)
-        if rise:
-            teleop.height = min(max(teleop.height + rise * PAD_HEIGHT_RATE_MPS * dt, HEIGHT_RANGE_M[0]),
-                                HEIGHT_RANGE_M[1])
-        color = self._flash[0] if now < self._flash[1] else led.dimmed(led.idle_color())
-        if color != self._color:
-            self._pad.set_color(color)
-            self._color = color
-        self._check_battery(teleop, now)
-
-    def _tilt_sticks(self) -> None:
-        """The controller's tilt since Lean started, as the right stick."""
-        gravity = self._pad.tilt()
-        if gravity is None:
-            return  # no motion sensors: the right stick still leans
-        x, y, z = gravity
-        norm = math.sqrt(x * x + y * y + z * z) or 1.0
-        forward, right = math.atan2(z, y), math.asin(min(max(x / norm, -1.0), 1.0))  # [rad]
-        if self._tilt_zero is None:
-            self._tilt_zero = (forward, right)
-        if self.sticks["rx"] or self.sticks["ry"]:
-            return
-        tilt = ((forward - self._tilt_zero[0] + math.pi) % (2 * math.pi) - math.pi, right - self._tilt_zero[1])
-        for key, angle, sign in zip(("ry", "rx"), tilt, PAD_TILT_SIGNS):
-            value = min(max(sign * angle / PAD_TILT_FULL_RAD, -1.0), 1.0)
-            self.sticks[key] = 0.0 if abs(value) < JOYSTICK_DEADZONE else value
-
-    def _press(self, button: str, teleop: "Teleop", now: float) -> None:
-        names = [mood.name for mood in led.MOODS]
-        if button == PAD_CROSS:
-            teleop.request("rest" if teleop.awake else "wake")
-        elif button == PAD_SQUARE:
-            teleop.request("greet")
-        elif button == PAD_TRIANGLE:
-            teleop.request("kick")
-        elif button == PAD_CIRCLE:
-            teleop.request(f"mood:{names[self.mood]}")
-        elif button in (PAD_L2, PAD_R2):
-            self.mood = (self.mood + (1 if button == PAD_R2 else -1)) % len(names)
-            teleop.status = f"Mood: {names[self.mood]} (Circle plays it)"
-            self._flash = (led.PAD_MOOD_COLORS[names[self.mood]], now + PAD_FLASH_S)
-        elif button == PAD_L1:
-            teleop.ring.torch = not teleop.ring.torch
-        elif button == PAD_L3:
-            teleop.request("crawl" if teleop.gait == "trot" else "trot")
-        elif button == PAD_R3:
-            teleop.request("lean" if teleop.mode == "turn" else "turn")
-        elif button == PAD_SHARE:
-            teleop.request("show_battery")
-            percent = teleop.robot.battery.percent
-            if percent is not None:
-                self._flash = (led.battery_color(percent), now + PAD_FLASH_S)
-        elif button in ("dpad_left", "dpad_right"):
-            step = PAD_SPEED_STEP if button == "dpad_right" else -PAD_SPEED_STEP
-            teleop.speed_scale = min(max(teleop.speed_scale + step, MIN_SPEED_SCALE), teleop.max_speed_scale)
-
-    def _hold_to_shutdown(self, held: Set[str], teleop: "Teleop", now: float) -> None:
-        """START held :data:`PAD_SHUTDOWN_HOLD_S` powers off."""
-        if PAD_START not in held:
-            self._shutdown_since = None
-            return
-        if self._shutdown_since is None:
-            self._shutdown_since = now
-        left = PAD_SHUTDOWN_HOLD_S - (now - self._shutdown_since)  # [s]; -inf once asked
-        if left <= 0.0 and self._shutdown_since != float("-inf"):
-            self._shutdown_since = float("-inf")  # once per hold
-            teleop.request("shutdown")
-        elif left > 0.0:
-            teleop.status = f"Keep holding START to power off ({math.ceil(left):.0f} s)"
-
-    def _check_battery(self, teleop: "Teleop", now: float) -> None:
-        if now < self._battery_next:
-            return
-        self._battery_next = now + PAD_BATTERY_CHECK_S
-        self.battery = self._pad.battery()
-        if self.battery is None:
-            return
-        percent, charging = self.battery
-        if charging or percent > PAD_BATTERY_LOW_PERCENT:
-            self._battery_warned = False
-        elif not self._battery_warned:
-            self._battery_warned = True
-            self._pad.rumble(2)
-            teleop.status = f"Controller battery low: {percent} %"
+            return self._robot._call("app." + name, *args, **kwargs)
+        except RuntimeError:
+            if self._robot.is_connected:
+                raise
+            logger.warning("chromapid stopped")
+            return None
 
 
-class Teleop:
-    """What Chromapi is doing; every robot call happens in :meth:`tick`'s thread."""
+class Talkie:
+    """The talkie-walkie: the page's voice on Chromapi's speaker, its microphone to the page, one way at a time."""
 
-    def __init__(self, robot: Chromapi, web_input: WebInput, hardware: bool,
-                 pad: Optional[GamepadControl] = None) -> None:
-        """Start lying down, trot, turn mode, full speed."""
-        self.robot = robot
-        self.web_input = web_input
-        self.pad = pad
-        self.hardware = hardware
-        self.ring = led.LedRing(robot)
-        self.awake = False
-        self.gait = "trot"
-        self.mode = "turn"  # right stick turns; "lean": it tilts the chassis
-        self._lean_target: Optional[Tuple[float, ...]] = None  # last (x, y, roll, pitch) sticks sent
-        self._leaning = False
-        self._lean_height0 = 0.0  # [m] height offset when Lean started
-        self.height = 0.0  # [m] chassis height offset, both modes
-        self.speed_scale = 1.0
-        self.status = "Ready: press Wake up"
-        self.shutting_down = False
-        self.on_shutdown: Callable[[str], None] = lambda power: None  # "shutdown", "reboot" or "quit", to the pages
-        self._actions: "queue.Queue[str]" = queue.Queue()
-        self._emote: Optional[Union[RecordedLegMove, RecordedMove]] = None
-        self._next_greeting_leg = "tl"
-        self._next_kick_leg = "tr"
-        self._body = BalanceMove(dt=1.0 / robot.loop_hz)  # Lean and the emotes' weight shift
-        self._moves = RecordedMoves()  # mood gestures, greeting and kick: assets/moves
-        dataset = (getattr(robot, "config", None) or {}).get("moves", {}).get("dataset")
-        if dataset:  # downloaded (or the cache) without holding the start-up
-            threading.Thread(target=self._load_dataset, args=(dataset,), daemon=True).start()
-        self._empty_since: Optional[float] = None  # [s]
-        self._battery_rank = 0  # lowest level seen (_LEVEL_RANK)
-        self._battery_mood: Optional[str] = None  # played once the emote ends
-        self._greeted = False
-        self.maintenance: Dict[str, Any] = {}  # job, running, ok, cancelled, log
-        self._tool: Optional["subprocess.Popen[str]"] = None
+    def __init__(self, link: RobotLink, audio: Dict[str, Any], hardware: bool) -> None:
+        """``audio``: the ``audio`` section of the configuration."""
+        self.link, self.audio, self.hardware = link, audio, hardware
+        self.volume = float(audio.get("volume", 0.25))
+        self.speaker_hint = str(audio.get("speaker", "")) if hardware else ""
+        self.note = ""  # what went wrong, for the page
         self._talk_out: Any = None  # PersistentAudioOutput
         self._talk_last = 0.0  # [s]
         self._talk_lock = threading.Lock()
         self._mic: Any = None  # MicStream
         self._listen_next: Optional[Callable[[bytes], None]] = None  # opens once the talk ends
 
-    def request(self, action: str) -> None:
-        """Queue an action (see :meth:`_do`); ``maintenance_cancel`` acts at once."""
-        if action == "maintenance_cancel":
-            self.cancel_maintenance()
-        else:
-            self._actions.put(action)
-
     def talk(self, pcm: bytes) -> None:
         """Play a chunk of the page's microphone (``TALK_RATE`` mono int16) on Chromapi's speaker."""
         if not pcm or len(pcm) > TALK_MAX_CHUNK or len(pcm) % 2:
             return
         self.listen_stop()  # one way at a time
-        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) * (self.robot.sound_volume / 32768.0)
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) * (self.volume / 32768.0)
         with self._talk_lock:
             if self._talk_out is None:
                 self._talk_out = self._open_speaker()
@@ -398,13 +139,12 @@ class Teleop:
         """A live output on Chromapi's speaker, at TALK_RATE if the device takes it."""
         from chromapi.media.audio import PersistentAudioOutput, find_output_device
 
-        hint = self.robot._speaker_hint
-        device = find_output_device(hint) if hint else None
+        device = find_output_device(self.speaker_hint) if self.speaker_hint else None
         for rate in (TALK_RATE, None):  # None: the device's rate
             out = PersistentAudioOutput(samplerate=rate, device=device)
             if out.start():
                 return out
-        self.status = "Talkie-walkie: no speaker"
+        self.note = "Talkie-walkie: no speaker"
         return None
 
     @property
@@ -422,14 +162,14 @@ class Teleop:
                 return True
         from chromapi.media.audio import MicStream
 
-        cfg = self.robot.config.get("audio", {}) if self.hardware else {}
+        cfg = self.audio if self.hardware else {}
         mic = MicStream(send, samplerate=TALK_RATE, gain=float(cfg.get("mic_gain", 1.0)),
                         denoise=bool(cfg.get("mic_denoise", True)))
         if not mic.start():
-            self.status = "Listening: no microphone"
+            self.note = "Listening: no microphone"
             return False
         self._mic = mic
-        self.ring.listening = True
+        self.link.call("ring_listening", True)
         return True
 
     def listen_stop(self) -> None:
@@ -438,9 +178,10 @@ class Teleop:
         mic, self._mic = self._mic, None
         if mic is not None:
             mic.stop()
-            self.ring.listening = False
+            self.link.call("ring_listening", False)
 
-    def _close_idle_talk(self) -> None:
+    def close_idle(self) -> None:
+        """The page stopped talking: the speaker closes, and a listening asked meanwhile starts."""
         with self._talk_lock:
             if self._talk_out is not None and time.monotonic() - self._talk_last > TALK_IDLE_S:
                 self._talk_out.stop()
@@ -449,350 +190,135 @@ class Teleop:
         if resume is not None:
             self.listen_start(resume)
 
-    def cancel_maintenance(self) -> None:
-        """Ctrl-C the running maintenance tool (not a flash)."""
-        tool = self._tool
-        if self.maintenance.get("job") in UNCANCELLABLE or tool is None or tool.poll() is not None:
-            return
-        self.maintenance["cancelled"] = True
-        self.status = "Cancelling..."
-        tool.send_signal(signal.SIGINT)
-        threading.Timer(MAINTENANCE_CANCEL_S, tool.kill).start()
 
-    @property
-    def walking(self) -> bool:
-        """A walk is under way (not settled on the neutral stance)."""
-        return self.robot.is_walking
 
-    @property
-    def max_speed_scale(self) -> float:
-        """Speed slider limit, lower when the battery is low."""
-        return LOW_BATTERY_SPEED_SCALE if self.robot.battery.level in (LOW, CRITICAL, EMPTY) else MAX_SPEED_SCALE
+class Web:
+    """The web app's own side: chromapid's link, Wi-Fi, SDK update, power, and what the page is shown."""
 
-    def _cap_speed(self) -> None:
-        if self.speed_scale > self.max_speed_scale:
-            self.speed_scale = self.max_speed_scale
-            self.status = f"Battery low: speed capped at {self.max_speed_scale:.0%}"
+    def __init__(self, link: RobotLink, hardware: bool, talkie: Optional[Talkie] = None) -> None:
+        """Nothing runs before :func:`main` starts its threads."""
+        self.link, self.hardware = link, hardware
+        self.talkie = talkie or Talkie(link, {}, hardware)
+        self.wifi: Optional[Wifi] = None  # on the robot only (main)
+        self.sdk_update: Optional[str] = None  # newer signed release tag (check_updates)
+        self.update: Dict[str, Any] = {}  # the SDK update, shown as a maintenance job
+        self._tool: Optional["subprocess.Popen[str]"] = None
+        self.shutting_down = False
+        self._note, self._note_until = "", 0.0
 
-    @property
-    def emote_running(self) -> bool:
-        """An emote is playing."""
-        return self._emote is not None
+    def note(self, text: str) -> None:
+        """Show ``text`` as the status for a few seconds."""
+        self._note, self._note_until = text, time.monotonic() + NOTE_S
 
-    def tick(self) -> None:
-        """One loop step: actions, emote, battery, sticks."""
-        self._close_idle_talk()
-        if self.maintenance.get("running"):
-            return
-        if self.pad is not None:
-            self.pad.poll(self, time.monotonic())
-        while not self._actions.empty():
-            self._do(self._actions.get())
-        if self._emote is not None and (self._emote.done or self.robot.active_move is not self._emote):
-            if self.robot.active_move is self._emote:
-                self.robot.stop_move()
-            self._emote = None
-        self._check_battery()
-        self._cap_speed()
-        if self.awake and self._emote is None:
-            self._drive()
-
-    def _do(self, action: str) -> None:
-        if action == "wake" and not self.awake:
-            self.status = "Waking up"
-            self.robot.wake_up(wait=True)
-            self.ring.set_persistent(led.render_idle)
-            self.awake = True
-            self._lean_target, self._leaning = None, False
-            self.status = "Standing"
-        elif action == "rest" and self.awake:
-            self._lie_down()
-            self.status = "Lying down"
-        elif action in ("trot", "crawl"):
-            if self.walking:
-                self.status = "Stop walking before changing the gait"
-            else:
-                self.gait = action
-                self.status = f"Gait: {action}"
-        elif action in ("turn", "lean"):
-            if self.walking or self._emote is not None:
-                self.status = "Stop moving before changing the mode"
-            else:
-                if action == "turn" and self._leaning:
-                    self._body.set_body_pose()  # back to the start pose; walking takes over from there
-                self.mode, self._lean_target, self._leaning = action, None, False
-                self.status = f"Mode: {action}"
-        elif action in ("greet", "kick", "kick_left", "kick_right"):
-            self._start_emote(action)
-        elif action == "identify":
-            self.ring.play_mood("scream")
-        elif action == "show_battery":
-            percent = self.robot.battery.percent
-            if percent is None:
-                self.status = "Battery not read yet"
-            else:
-                self.ring.flash(led.render_battery(percent), led.BATTERY_FLASH_S)
-        elif action.startswith("mood:") and (action[5:] in led.MOODS_BY_NAME or action[5:] in self.extra_moves()):
-            self._play_mood(action[5:])
-        elif action in MAINTENANCE:
-            self._start_maintenance(action)
-        elif action in POWER_COMMANDS:
-            self._shutdown(POWER_COMMANDS[action])
-
-    def resume_if_held(self) -> None:
-        """At start-up, take over a robot the firmware still holds standing."""
-        state = self.robot.get_state()
-        load = max((abs(v) for v in state.joint_loads.values()), default=0.0) if state else 0.0
-        logger.info("Start-up servo load: %.0f (held above %.0f)", load, HELD_LOAD)
-        if self.hardware and load > HELD_LOAD:
-            self._do("wake")
-            self.status = "Still standing: resumed"
-
-    def _lie_down(self) -> None:
-        self.robot.stop_walk(wait=True)
-        self.ring.set_persistent(led.render_off)
-        self.robot.rest()
-        self.awake = False
-        self._emote, self._leaning = None, False
-
-    def _start_maintenance(self, job: str) -> None:
-        if not isinstance(self.robot.backend, HardwareBackend):
-            self.status = "Maintenance works on the real robot only"
-        elif self.awake:
-            self.status = "Maintenance: lay Chromapi down first"
+    def action(self, name: str) -> Optional[str]:
+        """A page action: the SDK update and the power buttons here, the rest to chromapid. The power asked, if any."""
+        if name == "update_sdk":
+            self.start_update()
+        elif name == "maintenance_cancel" and self.update.get("running"):
+            pass  # mid-pip: half installed
+        elif name in POWER_COMMANDS:
+            self.power(name)
+            return name
         else:
-            self.maintenance = {"job": job, "running": True, "ok": None, "cancelled": False, "log": ""}
-            self.status = MAINTENANCE[job][1]
-            threading.Thread(target=self._maintain, args=(job,), name="chromapi-maintenance", daemon=True).start()
+            self.link.call("request", name)  # None: its answer (queued), not a sign that chromapid is down
+            if name and not self.link.up:
+                self.note(DAEMON_DOWN_STATUS)
+        return None
 
-    def _maintain(self, job: str) -> None:
-        """Hand the serial port to the ``chromapi`` tool, then take it back with the new calibration."""
-        self.ring.stop()
-        self.robot.disconnect()
+    def power(self, name: str) -> None:
+        """The daemon lays Chromapi down, then powers off or restarts; daemon down, this app does it."""
+        command = POWER_COMMANDS[name]
+        self.link.call("request", name)
+        if not self.link.up and self.hardware:
+            if subprocess.run(["systemctl", "--no-ask-password", command], check=False).returncode:
+                logger.error("Not allowed to %s the Pi: use its switch", command)
+
+    def start_update(self) -> None:
+        """``chromapi update --yes`` (Chromapi lying down, a signed release offered), then a restart into it."""
+        if self.update.get("running"):
+            return
+        robot = self.link.call("telemetry") or {}
+        if not self.hardware:
+            self.note("Updates work on the real robot only")
+        elif robot.get("awake"):
+            self.note("Update: lay Chromapi down first")
+        elif self.sdk_update is None:
+            self.note("Chromapi is up to date")
+        else:
+            self.update = {"job": "update_sdk", "running": True, "ok": None, "cancelled": False, "log": ""}
+            threading.Thread(target=self._update, name="chromapi-update", daemon=True).start()
+
+    def _update(self) -> None:
         try:
-            with subprocess.Popen([sys.executable, "-m", "chromapi", *MAINTENANCE[job][0]], stdout=subprocess.PIPE,
+            with subprocess.Popen([sys.executable, "-m", "chromapi", *UPDATE_JOB[0]], stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True) as tool:
                 self._tool = tool
                 try:
-                    log = tool.communicate(timeout=MAINTENANCE_TIMEOUT_S)[0]
+                    log = tool.communicate(timeout=UPDATE_TIMEOUT_S)[0]
                 except subprocess.TimeoutExpired:
                     tool.kill()
-                    log = tool.communicate()[0] + f"\ntimed out after {MAINTENANCE_TIMEOUT_S:.0f} s"
+                    log = tool.communicate()[0] + f"\ntimed out after {UPDATE_TIMEOUT_S:.0f} s"
             ok, log = tool.returncode == 0, log.strip()
         except OSError as exc:
             ok, log = False, str(exc)
         self._tool = None
-        cancelled = bool(self.maintenance.get("cancelled"))
-        logger.info("Maintenance %s %s:\n%s", job, "cancelled" if cancelled else "done" if ok else "failed", log)
-        if ok and isinstance(self.robot.backend, HardwareBackend):
-            self.robot.config = load_config()
-            self.robot.backend.apply_calibration(self.robot.config)
-        # The servo sweep leaves torque on. A setup step never: the set-up servos stay held at their center, even when
-        # a step fails or is cancelled (the step itself releases a servo blocked before its center).
-        if self.robot.connect() and not job.startswith("setup_servo_"):
-            self.robot.disable_motors()
-        self.ring.start()
+        logger.info("SDK update %s:\n%s", "done" if ok else "failed", log)
         last = log.splitlines()[-1] if log else ""
-        outcome = "Cancelled" if cancelled else "Done" if ok else "Failed"
-        self.status = f"{outcome}: {last}" if last else outcome
-        self.maintenance = {"job": job, "running": False, "ok": ok, "cancelled": cancelled,
-                            "log": "\n".join(log.splitlines()[-40:])}
+        self.note(f"{'Done' if ok else 'Failed'}: {last}" if last else "Done" if ok else "Failed")
+        self.update = {"job": "update_sdk", "running": False, "ok": ok, "cancelled": False,
+                       "log": "\n".join(log.splitlines()[-40:])}
+        if ok:
+            self.sdk_update = None
+            self.power("reboot")  # the new version starts; then Flash the firmware if it ships a newer one
 
-    def _load_dataset(self, dataset: str) -> None:
-        """Add the moves of the Hugging Face dataset ``config["moves"]["dataset"]`` to the bundled ones."""
-        try:
-            self._moves.update(RecordedMoves(dataset))
-        except Exception as exc:  # no huggingface_hub, never downloaded and offline, unknown dataset
-            logger.warning("Moves of %s not available: %s", dataset, exc)
-
-    def extra_moves(self) -> List[str]:
-        """Body moves without a mood of their own (from a dataset): listed after the moods."""
-        return [n for n in self._moves.list_moves() if n not in led.MOODS_BY_NAME and not self._moves.is_leg_move(n)]
-
-    def _play_mood(self, name: str) -> None:
-        """Sound and ring, plus the recorded move of the same name when Chromapi can move."""
-        duration_s = 0.0  # [s]
-        if name in self._moves.list_moves() and self._emote_refusal() is None:
-            gesture = self._moves.get(name, self._body)
-            self._emote, self._leaning = gesture, False
-            self.robot.play_move(gesture)
-            duration_s = gesture.duration
-        mood = name if name in led.MOODS_BY_NAME else self._moves.mood(name)
-        self.ring.play_mood(mood if mood in led.MOODS_BY_NAME else DATASET_MOOD, duration_s)
-
-    def _emote_refusal(self) -> Optional[str]:
-        """Why Chromapi cannot play an emote now; None if it can."""
-        refusal = None
-        if not self.awake:
-            refusal = "wake Chromapi up first"
-        elif self.mode != "turn":
-            refusal = "switch back to Turn mode"
-        elif self._emote is not None:
-            refusal = "an emote is already playing"
-        elif self.robot.is_walking:
-            refusal = "wait for Chromapi to stand still"
-        else:
-            tilt_deg = math.degrees(tilt(self.robot.get_imu_orientation()))
-            if tilt_deg > EMOTE_MAX_TILT_DEG:
-                refusal = f"Chromapi is not level ({tilt_deg:.0f}°)"
-        return refusal
-
-    def _start_emote(self, name: str) -> None:
-        refusal = self._emote_refusal()
-        if refusal:
-            self.status = f"{name.capitalize()}: {refusal}"
-            return
-        if name == "greet":
-            leg, self._next_greeting_leg = self._next_greeting_leg, "tr" if self._next_greeting_leg == "tl" else "tl"
-            self._emote = self._moves.get("greeting", self._body, leg)
-            self.robot.play_sound(GREETING_SOUND)
-        else:
-            leg = {"kick_left": "tl", "kick_right": "tr"}.get(name, self._next_kick_leg)
-            self._next_kick_leg = "tl" if leg == "tr" else "tr"
-            self._emote = self._moves.get("kick", self._body, leg)
-        self._leaning = False
-        self.robot.play_move(self._emote)
-        self.status = name.replace("_", " ").capitalize()
-
-    def _lean(self, x_in: float, y_in: float, roll_in: float, pitch_in: float, height: float) -> None:
-        """Pose the chassis, feet planted, from sticks in [-1, 1]."""
-        self._lean_target = (x_in, y_in, roll_in, pitch_in, height)
-        if not self._leaning or self.robot.active_move is not self._body:
-            self.robot.play_move(self._body)
-            self._leaning, self._lean_height0 = True, height
-        k = min(self.speed_scale, 1.0)
-        self._body.set_body_pose(
-            (x_in * MAX_LEAN_SHIFT_M * k, y_in * MAX_LEAN_SHIFT_M * k, height - self._lean_height0),
-            (roll_in * MAX_LEAN_RAD * k, pitch_in * MAX_LEAN_RAD * k),
-        )
-
-    def _drive(self) -> None:
-        pad = self.pad
-        sticks = pad.sticks if pad is not None and pad.active(time.monotonic()) else self.web_input.read()
-        if self.mode == "lean":
-            # Chassis frame: +X forward, +Y left; roll > 0 right, pitch > 0 nose down
-            shift, tilt = _in_circle(sticks["ly"], -sticks["lx"]), _in_circle(sticks["rx"], sticks["ry"])
-            target = (*shift, *tilt, self.height)
-            # No ramp: the stick goes straight through, BalanceMove's joint speed limit smooths it (stick circles,
-            # MuJoCo: feet slide ~1 mm; 12 mm with shift and tilt circling together at 2 s a turn).
-            if target != self._lean_target and (self._lean_target is not None or any(target)):
-                self._lean(*target)
-            return
-        vx = sticks["ly"] * NOMINAL_LINEAR_MPS * self.speed_scale
-        vy = -sticks["lx"] * NOMINAL_LINEAR_MPS * self.speed_scale  # stick right, walk() positive left
-        wz = -sticks["rx"] * MAX_ANGULAR_RAD_S * self.speed_scale
-        height = WALK_POSTURE[2] + self.height  # [m]
-        move = self.robot.walk_move
-        if vx == vy == wz == 0.0 and self.robot.active_move is not move:
-            if (move.height_target if move is not None else WALK_POSTURE[2]) == height:
-                return
-        try:
-            self.robot.walk(vx=vx, vy=vy, wz=wz, pattern=self.gait).set_body_height(height)
-        except RuntimeError as exc:  # battery too low
-            self.status = str(exc)
-
-    def startup_mood(self) -> str:
-        """The startup mood: scream, or the battery's mood if already low."""
-        level = self.robot.battery.level
-        self._battery_rank = _LEVEL_RANK[level]
-        self._greeted = True
-        return BATTERY_MOODS.get(level, "alert" if level == EMPTY else "scream")
-
-    def _check_battery(self) -> None:
-        level = self.robot.battery.level
-        if self._greeted and _LEVEL_RANK[level] > self._battery_rank:
-            self._battery_rank = _LEVEL_RANK[level]
-            self._battery_mood = BATTERY_MOODS.get(level, self._battery_mood)
-            if self.pad is not None and level in (LOW, CRITICAL):
-                self.pad.rumble(2 if level == LOW else 3)
-        if self._battery_mood is not None and self._emote is None:
-            self.ring.play_mood(self._battery_mood)
-            self._battery_mood = None
-        if level != EMPTY:
-            self._empty_since = None
-            return
-        self.awake = False  # the SDK lies Chromapi down
-        self.status = "Battery empty: lying down" + (", then powering off" if self.hardware else "")
-        if self._empty_since is None:
-            self._empty_since = time.monotonic()
-        elif self.hardware and time.monotonic() - self._empty_since > EMPTY_SHUTDOWN_S:
-            self._shutdown()
-
-    def _shutdown(self, command: Optional[str] = "poweroff") -> None:
-        """Lie down, release the servos, stop the app, then ``systemctl <command>`` (None: stop only)."""
-        self.shutting_down = True
-        self.on_shutdown({v: k for k, v in POWER_COMMANDS.items()}[command])
-        self.status = {"reboot": "Restarting", "poweroff": "Powering off"}.get(command or "", "Developer mode: app stopped")
-        if self.awake:
-            self._lie_down()
-        self.ring.stop()
-        self.robot.disconnect(disable_torque=True)
-        if command is None:
-            logger.info("Developer mode: app stopped, serial port free. Back with 'sudo systemctl start chromapi@%s' "
-                        "or by switching Chromapi off and on.", getpass.getuser())
-            return
-        if self.hardware and subprocess.run(["systemctl", "--no-ask-password", command], check=False).returncode:
-            logger.error("Not allowed to %s the Pi: the robot is lying down and limp, use its switch. "
-                         "'chromapi run' started as the system service can do it.", command)
-
-
-def telemetry(robot: Chromapi, teleop: Teleop, camera: Any, connected: bool) -> Dict[str, Any]:
-    """State sent to the page."""
-    state = robot.get_state()
-    stale = state is None or time.monotonic() - state.timestamp > STATE_STALE_S
-    fan = fan_service.status() if teleop.hardware else None
-    firmware, shipped = getattr(robot.backend, "firmware_version", None), shipped_version()
-    data: Dict[str, Any] = {
-        "link": "no serial port" if not connected else "STM32 not answering" if stale else "ok",
-        "simulation": not teleop.hardware,
-        "awake": teleop.awake,
-        "gait": teleop.gait,
-        "mode": teleop.mode,
-        "torch": teleop.ring.torch,
-        "ring": "rainbow" if led.idle_rainbow() else "#%02x%02x%02x" % led.idle_color(),
-        "fan": fan[0] if fan is not None else None,
-        "fan_auto": fan is not None and fan[1],
-        "speed_scale": teleop.speed_scale,
-        "speed_max": teleop.max_speed_scale,
-        "height_mm": round(teleop.height * 1000),
-        "walking": teleop.walking,
-        "emote": teleop.emote_running,
-        "maintenance": teleop.maintenance,
-        "status": teleop.status,
-        "cpu_temp": fan_service.cpu_temp_c(),
-        "host": socket.gethostname(),
-        "versions": {"sdk": sdk_version(), "firmware": firmware, "firmware_shipped": shipped,
-                     "firmware_update": teleop.hardware and connected and not stale and update_available(firmware, shipped)},
-        "battery": {"percent": robot.battery.percent, "level": robot.battery.level},
-        "cam_rec": camera.recording_status() if camera is not None else None,
-        "viewers": camera.viewers if camera is not None else 0,
-        "gamepad": {"battery": teleop.pad.battery and teleop.pad.battery[0], "tilt_lean": teleop.pad.tilt_lean}
-        if teleop.pad is not None and teleop.pad.connected else None,
-    }
-    if state is not None and not stale:
+    def telemetry(self, camera: Any) -> Dict[str, Any]:
+        """The daemon's state (defaults while it is down), and the web app's own."""
+        robot = self.link.call("telemetry")
+        data: Dict[str, Any] = robot if robot is not None else {
+            "link": "down", "simulation": not self.hardware, "awake": False, "script": False,
+            "power_command": None, "gait": "trot", "mode": "turn", "torch": False, "ring": "#000000",
+            "speed_scale": 1.0, "speed_max": 1.0, "height_mm": 0, "walking": False, "emote": False,
+            "maintenance": {}, "status": DAEMON_DOWN_STATUS, "gamepad": None,
+            "versions": {"sdk": sdk_version(), "firmware": None, "firmware_shipped": shipped_version(),
+                         "firmware_update": False},
+            "battery": {"percent": None, "level": None},
+        }
+        fan = fan_service.status() if self.hardware else None
         data.update(
-            voltage=state.voltage_v or None,
-            current=state.current_a,
-            power=state.power_w,
-            tilt_deg=math.degrees(tilt(state.imu_quat_wxyz)),
-            contacts={leg: bool(on) for leg, on in state.foot_contacts.items()},
-            servos={
-                "missing": state.missing_servos,
-                "max_temp": max(state.joint_temperatures.values(), default=None),
-            },
+            fan=fan[0] if fan is not None else None,
+            fan_auto=fan is not None and fan[1],
+            cpu_temp=fan_service.cpu_temp_c(),
+            host=socket.gethostname(),
+            wifi=self.wifi.state if self.wifi is not None else None,
+            cam_rec=camera.recording_status() if camera is not None else None,
+            viewers=camera.viewers if camera is not None else 0,
         )
-    return data
+        data["versions"]["sdk_update"] = self.sdk_update
+        if self.update:
+            data["maintenance"] = self.update
+            if self.update.get("running"):
+                data["status"] = UPDATE_JOB[1]
+        if self.talkie.note:
+            self.note(self.talkie.note)
+            self.talkie.note = ""
+        if self._note and time.monotonic() < self._note_until:
+            data["status"] = self._note
+        return data
 
 
-def build_server(teleop: Teleop, web_input: WebInput, camera: Any, record_dir: Path,
-                 snapshot: Any, access: Access, https: bool = False) -> "tuple[Flask, SocketIO]":
-    """Flask app (page, camera, recordings, report) and its Socket.IO events, behind the access code."""
+def build_server(web: "Web", camera: Any, record_dir: Path, snapshot: Any, access: Access,
+                 https: bool = False) -> "tuple[Flask, SocketIO]":
+    """Flask app (page, camera, recordings, report) and its Socket.IO events, behind the access code.
+
+    The robot's events go to chromapid (``web.link``); the camera, Wi-Fi, talkie-walkie and power stay here.
+    """
+    link = web.link
     app = Flask(__name__, static_folder=str(STATIC_DIR))
     app.secret_key = access.secret_key
     app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict", SESSION_COOKIE_SECURE=https,
                       PERMANENT_SESSION_LIFETIME=SESSION_LIFETIME_S)
-    socketio = SocketIO(app, async_mode="threading")
-    # sid -> access generation, in arrival order: the first page drives, the others watch
+    socketio = SocketIO(app, async_mode="threading", ping_interval=SOCKET_PING_INTERVAL_S,
+                        ping_timeout=SOCKET_PING_TIMEOUT_S)
     clients: Dict[str, str] = {}
     clients_lock = threading.Lock()
 
@@ -899,6 +425,13 @@ def build_server(teleop: Teleop, web_input: WebInput, camera: Any, record_dir: P
     def video_feed() -> Any:
         if camera is None:
             return Response("camera disabled", status=404)
+        # Without it, a page gone without closing counted as watching
+        sock = request.environ.get("werkzeug.socket")
+        if sock is not None and hasattr(socket, "TCP_USER_TIMEOUT"):
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, int(STREAM_DEAD_S * 1000))
+            except OSError:
+                pass
         return Response(camera.mjpeg(), mimetype="multipart/x-mixed-replace; boundary=frame")
 
     @app.route("/recordings/<path:name>")
@@ -924,8 +457,8 @@ def build_server(teleop: Teleop, web_input: WebInput, camera: Any, record_dir: P
 
     @app.route("/moods")
     def moods() -> Any:
-        return {"moods": [{"name": m.name, "emoji": m.emoji} for m in led.MOODS]
-                + [{"name": name, "emoji": "✨"} for name in teleop.extra_moves()]}
+        moods = link.call("moods")  # with the dataset's moves; chromapid down: the built-in moods
+        return {"moods": moods if moods is not None else [{"name": m.name, "emoji": m.emoji} for m in led.MOODS]}
 
     @app.route("/servos")
     def servos() -> Any:
@@ -955,8 +488,8 @@ def build_server(teleop: Teleop, web_input: WebInput, camera: Any, record_dir: P
             was_pilot = next(iter(clients), None) == request.sid  # type: ignore[attr-defined]
             clients.pop(request.sid, None)  # type: ignore[attr-defined]
         if was_pilot:
-            web_input.release()
-            teleop.listen_stop()
+            link.call("release_axes")
+            web.talkie.listen_stop()
             announce_roles()
         elif clients:
             announce_roles()
@@ -964,68 +497,126 @@ def build_server(teleop: Teleop, web_input: WebInput, camera: Any, record_dir: P
     @socketio.on("axes")
     @pilot_only
     def on_axes(data: Any) -> None:
-        web_input.set_axes(data or {})
+        link.call("set_axes", data if isinstance(data, dict) else {})
 
     @socketio.on("action")
     @pilot_only
     def on_action(data: Any) -> None:
-        teleop.request(str((data or {}).get("name", "")))
+        power = web.action(str((data or {}).get("name", "")))
+        if power:
+            socketio.emit("goodbye", power)
 
     @socketio.on("set_speed")
     @pilot_only
     def on_speed(data: Any) -> None:
-        teleop.speed_scale = min(max(float((data or {}).get("value", 1.0)), MIN_SPEED_SCALE), teleop.max_speed_scale)
+        link.call("set_speed", float((data or {}).get("value", 1.0)))
 
     @socketio.on("set_height")
     @pilot_only
     def on_height(data: Any) -> None:
-        teleop.height = min(max(float((data or {}).get("mm", 0.0)) / 1000.0, HEIGHT_RANGE_M[0]), HEIGHT_RANGE_M[1])
+        link.call("set_height", float((data or {}).get("mm", 0.0)))
 
     @socketio.on("talk")
     @pilot_only
     def on_talk(data: Any) -> None:
         if isinstance(data, (bytes, bytearray)):
-            teleop.talk(bytes(data))
+            web.talkie.talk(bytes(data))
 
     @socketio.on("listen_start")
     @pilot_only
     def on_listen_start(data: Any = None) -> None:
         sid = request.sid  # type: ignore[attr-defined]
-        teleop.listen_start(lambda pcm: socketio.emit("listen", pcm, to=sid))
+        web.talkie.listen_start(lambda pcm: socketio.emit("listen", pcm, to=sid))
 
     @socketio.on("listen_stop")
     @pilot_only
     def on_listen_stop(data: Any = None) -> None:
-        teleop.listen_stop()
+        web.talkie.listen_stop()
 
     @socketio.on("set_pad_tilt")
     @pilot_only
     def on_pad_tilt(data: Any) -> None:
-        if teleop.pad is not None:
-            teleop.pad.tilt_lean = bool((data or {}).get("on"))
+        link.call("set_pad_tilt", bool((data or {}).get("on")))
 
     @socketio.on("set_torch")
     @pilot_only
     def on_torch(data: Any) -> None:
-        teleop.ring.torch = bool((data or {}).get("on"))
+        link.call("set_torch", bool((data or {}).get("on")))
+
+    @socketio.on("forget_settings")
+    @pilot_only
+    def on_forget_settings(data: Any) -> None:
+        link.call("forget_settings", str((data if isinstance(data, dict) else {}).get("what", "")))
+        if not link.up:
+            web.note(DAEMON_DOWN_STATUS)
+
+    @socketio.on("set_wheel")
+    @pilot_only
+    def on_set_wheel(data: Any) -> None:
+        """``{"emotes": [...]}`` (existing emotes, in pages of 8), or ``{"emotes": null}`` for the default wheel."""
+        emotes = (data if isinstance(data, dict) else {}).get("emotes")
+        try:
+            link.call("set_wheel", [str(e) for e in emotes] if isinstance(emotes, list) else None)
+        except ValueError as exc:
+            web.note(str(exc))
 
     @socketio.on("set_ring_color")
     @pilot_only
     def on_ring_color(data: Any) -> None:
         """``{"rgb": [r, g, b]}`` (0-255), ``{"rainbow": true}``, or ``{}`` for the default."""
-        data = data or {}
+        data = data if isinstance(data, dict) else {}
         rgb = data.get("rgb")
-        if data.get("rainbow"):
-            led.set_idle_rainbow()
-        else:
-            led.set_idle_color((int(rgb[0]), int(rgb[1]), int(rgb[2])) if isinstance(rgb, list) and len(rgb) == 3 else None)
+        link.call("set_ring_color", rgb=[int(c) for c in rgb] if isinstance(rgb, list) and len(rgb) == 3 else None,
+                  rainbow=bool(data.get("rainbow")))
 
     @socketio.on("set_fan")
     @pilot_only
     def on_fan(data: Any) -> None:
-        if teleop.hardware:
+        if web.hardware:
             data = data or {}
             fan_service.request(None if data.get("auto") else float(data.get("percent", 100.0)))
+
+    def wifi_job(job: Callable[[Wifi], None]) -> None:
+        """Run a Wi-Fi request off the socket's thread (scans and joins take seconds); its error goes to that page."""
+        wifi, sid = web.wifi, request.sid  # type: ignore[attr-defined]
+        if wifi is None:
+            socketio.emit("wifi_error", "Wi-Fi settings work on the robot only", to=sid)
+            return
+
+        def run() -> None:
+            try:
+                job(wifi)
+            except WifiError as exc:
+                socketio.emit("wifi_error", str(exc), to=sid)
+
+        threading.Thread(target=run, name="chromapi-wifi", daemon=True).start()
+
+    @socketio.on("wifi_scan")
+    @pilot_only
+    def on_wifi_scan(data: Any = None) -> None:
+        """``{"scan": false}``: only the hotspot's name and password (no scan, seconds faster)."""
+        sid, scan = request.sid, (data or {}).get("scan", True)  # type: ignore[attr-defined]
+        wifi_job(lambda wifi: socketio.emit("wifi_networks", {"networks": wifi.networks() if scan else None,
+                                                              "hotspot": wifi.hotspot()}, to=sid))
+
+    @socketio.on("wifi_connect")
+    @pilot_only
+    def on_wifi_connect(data: Any) -> None:
+        data = data if isinstance(data, dict) else {}
+        wifi_job(lambda wifi: wifi.connect(str(data.get("ssid", "")), str(data.get("password", "")),
+                                           bool(data.get("wpa3_only"))))
+
+    @socketio.on("wifi_forget")
+    @pilot_only
+    def on_wifi_forget(data: Any) -> None:
+        ssid = str((data if isinstance(data, dict) else {}).get("ssid", ""))
+        wifi_job(lambda wifi: wifi.forget(ssid))
+
+    @socketio.on("wifi_hotspot")
+    @pilot_only
+    def on_wifi_hotspot(data: Any) -> None:
+        on = bool((data or {}).get("on"))
+        wifi_job(lambda wifi: wifi.set_hotspot(on))
 
     @socketio.on("camera_record")
     @pilot_only
@@ -1040,6 +631,24 @@ def build_server(teleop: Teleop, web_input: WebInput, camera: Any, record_dir: P
     return app, socketio
 
 
+
+def check_updates(web: Web) -> None:
+    """Every UPDATE_CHECK_S, the latest signed release into ``web.sdk_update`` (quiet without the Internet)."""
+    while not web.shutting_down:
+        try:
+            web.sdk_update = sdk_update.check()
+        except (sdk_update.UpdateError, OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("Update check: %s", exc)
+        time.sleep(UPDATE_CHECK_S)
+
+
+def watch_wifi(web: Web) -> None:
+    """Every WIFI_REFRESH_S, the network the robot is on into ``web.wifi.state`` (nmcli stays off the page's calls)."""
+    while not web.shutting_down and web.wifi is not None:
+        web.wifi.refresh()
+        time.sleep(WIFI_REFRESH_S)
+
+
 def _lan_ip() -> str:
     """This machine's LAN address (no packet is sent)."""
     try:
@@ -1051,9 +660,9 @@ def _lan_ip() -> str:
 
 
 def main() -> int:
-    """Serve the web app until Ctrl-C (or the page's power-off button)."""
+    """Serve the web app until Ctrl-C (or systemd's SIGINT)."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--sim", action="store_true", help="run in MuJoCo instead of on the robot")
+    parser.add_argument("--sim", action="store_true", help="on a PC: the simulation's chromapid (started if none runs)")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=5000)
     parser.add_argument("--no-camera", action="store_true")
@@ -1067,29 +676,23 @@ def main() -> int:
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
     hardware = not args.sim
 
-    # Heavy setup before connect(): it would starve the control loop
-    robot = Chromapi(backend="hardware" if hardware else "mujoco", launch_viewer=not hardware)
-    web_input = WebInput()
-    teleop = Teleop(robot, web_input, hardware, GamepadControl())
-    teleop.on_shutdown = lambda power: socketio.emit("goodbye", power)
+    if args.sim:  # the simulation's chromapid, started (with its window) if none runs
+        RemoteChromapi(sim=True).__enter__().disconnect()
+    link = RobotLink(LOCAL)
+    web = Web(link, hardware, Talkie(link, load_config().get("audio", {}), hardware))
     camera = None
     if hardware and not args.no_camera:
         from chromapi.web.camera import CameraStreamer
 
         camera = CameraStreamer(load_config().get("camera", {}), device=args.camera_index)
         camera.start()
-
-    connected = robot.connect()
-    if not connected:
-        logger.error("Cannot open the serial port: retrying every %.0f s", RECONNECT_S)
-    teleop.ring.start()
     certificate = None if args.http else tls_certificate()
-    app, socketio = build_server(teleop, web_input, camera, args.record_dir,
-                                 lambda: telemetry(robot, teleop, camera, connected), Access(),
+    app, socketio = build_server(web, camera, args.record_dir, lambda: web.telemetry(camera), Access(),
                                  https=certificate is not None)
     threading.Thread(
         target=lambda: socketio.run(app, host=args.host, port=args.port, use_reloader=False,
-                                    allow_unsafe_werkzeug=True, log_output=False, ssl_context=certificate),
+                                    allow_unsafe_werkzeug=True, log_output=False,
+                                    ssl_context=tls_context(certificate) if certificate else None),
         name="chromapi-web", daemon=True,
     ).start()
     scheme = "https" if certificate else "http"
@@ -1101,38 +704,34 @@ def main() -> int:
     else:
         logger.info("Web app on %s://%s:%d", scheme, args.host, args.port)
 
-    next_telemetry = next_connect = time.monotonic()
-    greeted = False
+    if hardware:
+        threading.Thread(target=check_updates, args=(web,), name="chromapi-update-check", daemon=True).start()
+        web.wifi = Wifi()
+        threading.Thread(target=watch_wifi, args=(web,), name="chromapi-wifi-watch", daemon=True).start()
+    up_since: Optional[float] = None  # [s] chromapid answering since
+    confirmed, said_goodbye = False, False
     try:
-        while not teleop.shutting_down and robot.backend.is_alive():
+        while True:
+            data = web.telemetry(camera)
+            socketio.emit("telemetry", data)
+            power = data.get("power_command")  # the gamepad's START, an empty battery
+            if power and not said_goodbye:
+                socketio.emit("goodbye", power)
+            said_goodbye = bool(power)
             now = time.monotonic()
-            if not connected and now >= next_connect:
-                connected, next_connect = robot.connect(), now + RECONNECT_S
-            if connected:
-                if not greeted and robot.get_state() is not None:
-                    teleop.resume_if_held()
-                    # Threaded: the first sound loads PortAudio
-                    threading.Thread(target=teleop.ring.play_mood, args=(teleop.startup_mood(),), name="chromapi-greeting",
-                                     daemon=True).start()
-                    greeted = True
-                teleop.tick()
-            if now >= next_telemetry:
-                socketio.emit("telemetry", telemetry(robot, teleop, camera, connected))
-                next_telemetry = now + TELEMETRY_PERIOD_S
-            time.sleep(TICK_S)
+            up_since = (up_since or now) if link.up else None
+            if not confirmed and up_since is not None and now - up_since >= UPDATE_CONFIRM_S:
+                sdk_update.confirm()  # the new version runs: no going back
+                confirmed = True
+            web.talkie.close_idle()
+            time.sleep(TELEMETRY_PERIOD_S)
     except KeyboardInterrupt:
         pass
     finally:
-        if teleop.pad is not None:
-            teleop.pad.close()
+        web.shutting_down = True
+        web.talkie.listen_stop()
         if camera is not None:
             camera.stop()
-        teleop.cancel_maintenance()
-        if not teleop.shutting_down and robot.is_connected:  # during maintenance, the port is the tool's
-            if teleop.awake:
-                teleop._lie_down()
-            teleop.ring.stop()
-            robot.disconnect(disable_torque=True)
     return 0
 
 
