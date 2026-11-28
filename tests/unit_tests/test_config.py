@@ -44,3 +44,14 @@ def test_tibia_folds_with_the_femur_direction(monkeypatch):
     ]:
         cal._tibia_follows_femur(None, servos, femur)(raw_direction)
         assert moves[-1] == {femur[:-1] + "3": expected}
+
+
+def test_a_femur_clearance_leaves_its_tibia_to_the_sweep():
+    """The tibia folds once, for the first half-sweep's side: no up-then-down on the left legs (sign -1)."""
+    from chromapi.kinematics import kromatics as K
+    from chromapi.utils import calibrate_servo_centers as cal
+
+    for femur in ("tl_2", "tr_2", "bl_2", "br_2"):
+        pose = cal.clearance_pose(femur)
+        assert pose[femur] == 0.0 and pose[femur[:-1] + "3"] == K.REST_POSE[femur[:-1] + "3"]
+    assert cal.clearance_pose("tl_3")["tl_3"] == 0.0
