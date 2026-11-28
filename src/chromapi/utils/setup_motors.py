@@ -128,7 +128,6 @@ def setup_one(bridge: BridgeClient, new_id: int, ids: List[int]) -> int:
         print(f"[!] Read back different from what was written (lost frame?): {wrong}. Run again.")
         return 1
     # Held at its center (q=0) so that its horn and leg are mounted straight, whatever position it came in
-    # Wait for it: the web app takes the robot back right after, holding each servo where it reads it.
     # Sent again on every poll: a lost frame on the bus would otherwise leave it where it was.
     deadline = time.monotonic() + CENTER_TIMEOUT_S
     while time.monotonic() < deadline:
