@@ -1,0 +1,9 @@
+# The installed release's system files, started by `chromapi update`: see chromapi-system.sh.
+# Installed as /etc/systemd/system/chromapi-system.service by deploy/install_system.sh.
+[Unit]
+Description=Chromapi: system files of the installed release
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/chromapi-system
+TimeoutStartSec=120

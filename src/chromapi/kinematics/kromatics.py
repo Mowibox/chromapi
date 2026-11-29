@@ -170,6 +170,11 @@ class Kromatics:
             for leg in LEG_NAMES
         }
 
+    def body_height(self, q: Union[JointDict, Sequence[float]]) -> float:
+        """Hip-to-foot drop [m] of ``q``, mean of the 4 legs: the height :meth:`stance_targets` would give."""
+        feet = self.forward_kinematics(q)
+        return float(np.mean([self._hip_origin_chassis(leg)[2] - feet[leg][2] for leg in LEG_NAMES]))
+
     def _run_qp(
         self,
         body_xyz: Vector3,

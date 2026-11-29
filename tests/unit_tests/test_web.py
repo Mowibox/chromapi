@@ -2,6 +2,8 @@
 """Unit tests for the web app (``chromapi run``) and the recorded moves it plays."""
 
 import math
+import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -15,32 +17,46 @@ from chromapi.locomotion.recorded_move import (
     RecordedMove,
     RecordedMoves,
 )
+from chromapi import teleop as tp
 from chromapi.web import app as web
 
 
 class StubTeleop:
-    """Records the actions the page asks for."""
+    """What the gamepad reads and asks of the Teleop it drives."""
 
     def __init__(self):
         """No action yet."""
-        self.actions, self.speed_scale, self.max_speed_scale = [], 1.0, web.MAX_SPEED_SCALE
+        self.actions, self.speed_scale, self.max_speed_scale, self.script = [], 1.0, tp.MAX_SPEED_SCALE, False
 
     def request(self, action):
         """Store the action."""
         self.actions.append(action)
 
-    def listen_stop(self):
-        """The pilot left: nothing to close here."""
 
-    def extra_moves(self):
-        """A dataset move, listed after the moods."""
-        return ["wiggle"]
+class StubLink:
+    """chromapid, as the web app sees it: records the calls; ``answers`` gives their results."""
+
+    def __init__(self, answers=None, up=True):
+        """No call yet."""
+        self.calls, self.answers, self.up = [], dict(answers or {}), up
+
+    def call(self, name, *args, **kwargs):
+        """Store the call, answer it (None: chromapid down)."""
+        self.calls.append((name, *args, *kwargs.values()))
+        return self.answers.get(name) if self.up else None
+
+
+def _server(tmp_path, link=None, hardware=False, camera=None, snapshot=lambda: {}):
+    """The web app's Flask and Socket.IO, on a stub chromapid."""
+    w = web.Web(link or StubLink({"moods": [{"name": "wiggle", "emoji": "✨"}]}), hardware)
+    app, socketio = web.build_server(w, camera, tmp_path, snapshot, web.Access(tmp_path / "access.json"))
+    return w, app, socketio
 
 
 def test_deadman_centres_the_sticks(monkeypatch):
     """When the page goes silent, the sticks read zero: the robot stops but is not released."""
-    monkeypatch.setattr(web, "INPUT_TIMEOUT_S", 0.05)
-    web_input = web.WebInput()
+    monkeypatch.setattr(tp, "INPUT_TIMEOUT_S", 0.05)
+    web_input = tp.WebInput()
     web_input.set_axes({"ly": 1.0, "lx": 0.05})  # lx inside the deadzone
     assert web_input.read() == {"lx": 0.0, "ly": 1.0, "rx": 0.0, "ry": 0.0}
     time.sleep(0.1)
@@ -48,12 +64,10 @@ def test_deadman_centres_the_sticks(monkeypatch):
 
 
 def test_server_serves_the_page_offline_and_relays_intentions(monkeypatch, tmp_path):
-    """The page and its socket.io client come from the robot; page events reach the teleop."""
-    teleop, web_input = StubTeleop(), web.WebInput()
+    """The page and its socket.io client come from the robot; page events reach chromapid."""
     written = []
     monkeypatch.setattr(web, "write_report", lambda path, use_bridge, extra: _fake_report(path, use_bridge, extra, written))
-    access = web.Access(tmp_path / "access.json")
-    app, socketio = web.build_server(teleop, web_input, None, tmp_path, lambda: {"battery": {"percent": 42}}, access)
+    w, app, socketio = _server(tmp_path, snapshot=lambda: {"battery": {"percent": 42}})
     http = app.test_client()
     page = http.get("/").get_data(as_text=True)
     assert '<script src="/static/socket.io.min.js">' in page and "cdnjs" not in page
@@ -87,8 +101,10 @@ def test_server_serves_the_page_offline_and_relays_intentions(monkeypatch, tmp_p
     assert (tmp_path / "access.keep").exists()
     assert http.delete("/recordings/20261027-101011_camera.avi").status_code == 200
     assert [f["kind"] for f in http.get("/gallery").get_json()["files"]] == ["photo"]
-    moods = http.get("/moods").get_json()["moods"]
-    assert len(moods) == 18 and moods[-1] == {"name": "wiggle", "emoji": "✨"}
+    assert http.get("/moods").get_json()["moods"] == [{"name": "wiggle", "emoji": "✨"}]  # chromapid's list
+    w.link.up = False
+    assert len(http.get("/moods").get_json()["moods"]) == 17  # chromapid down: the built-in moods
+    w.link.up = True
     report = http.get("/report")
     assert report.status_code == 200 and b"no bridge" in report.data and b'"percent": 42' in report.data
     assert not written[0].exists()  # no copy left on the robot
@@ -98,9 +114,8 @@ def test_server_serves_the_page_offline_and_relays_intentions(monkeypatch, tmp_p
     client.emit("action", {"name": "greet"})
     client.emit("axes", {"ly": 0.5})
     client.emit("set_speed", {"value": 5.0})
-    assert teleop.actions == ["greet"]
-    assert web_input.read()["ly"] == 0.5
-    assert teleop.speed_scale == web.MAX_SPEED_SCALE  # clamped
+    assert ("request", "greet") in w.link.calls and ("set_axes", {"ly": 0.5}) in w.link.calls
+    assert ("set_speed", 5.0) in w.link.calls  # clamped by chromapid (Teleop.set_speed)
 
 
 def _fake_report(path, use_bridge, extra, written):
@@ -188,7 +203,7 @@ def test_led_ring_flash_then_back_to_persistent_and_torch_over_all(monkeypatch):
 def _maintenance_teleop(monkeypatch):
     """A Teleop on a stub hardware robot, lying down; returns it and the robot calls it records."""
 
-    class Backend(web.HardwareBackend):
+    class Backend(tp.HardwareBackend):
         def __init__(self):
             self.applied = None
 
@@ -215,8 +230,8 @@ def _maintenance_teleop(monkeypatch):
         def start(self):
             Robot.calls.append("ring on")
 
-    monkeypatch.setattr(web, "load_config", lambda: {"servos": {}})
-    teleop = web.Teleop(Robot(), web.WebInput(), hardware=True)
+    monkeypatch.setattr(tp, "load_config", lambda: {"servos": {}})
+    teleop = tp.Teleop(Robot(), tp.WebInput(), hardware=True)
     teleop.ring = Ring()
     return teleop, Robot
 
@@ -267,6 +282,43 @@ def test_maintenance_hands_the_port_over_then_applies_the_calibration(monkeypatc
     assert ran[-1][-4:] == ["motors", "setup", "--id", "12"] and "limp" not in robot.calls
 
 
+def test_sdk_update_runs_only_when_offered_then_restarts(monkeypatch):
+    """Here, not in chromapid (it must work without it): lying down and a signed release offered, then a reboot."""
+    import subprocess
+
+    ran = []
+
+    class Tool:
+        returncode = 0
+
+        def __init__(self, cmd, **kwargs):
+            ran.append(cmd)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def communicate(self, timeout=None):
+            return "Installed v1.1.0\n", None
+
+    monkeypatch.setattr(subprocess, "Popen", Tool)
+    link = StubLink({"telemetry": {"awake": False}})
+    w = web.Web(link, hardware=True)
+    w.action("update_sdk")
+    assert not ran and w._note == "Chromapi is up to date"
+    w.sdk_update = "v1.1.0"
+    link.answers["telemetry"] = {"awake": True}
+    w.action("update_sdk")
+    assert not ran and "lay Chromapi down" in w._note
+    link.answers["telemetry"] = {"awake": False}
+    w.action("update_sdk")
+    _until(lambda: not w.update.get("running"), 5.0)
+    assert ran[0][-2:] == ["update", "--yes"] and w.update["ok"] and w.sdk_update is None
+    assert ("request", "reboot") in link.calls  # chromapid lays Chromapi down, then restarts the Pi
+
+
 def test_maintenance_cancel_interrupts_the_tool_but_not_a_flash(monkeypatch, tmp_path):
     """Cancel is a Ctrl-C to the tool, acted on at once; the robot is taken back as after any job."""
     tool = tmp_path / "tool.sh"
@@ -275,7 +327,7 @@ def test_maintenance_cancel_interrupts_the_tool_but_not_a_flash(monkeypatch, tmp
     tool.write_text(f"#!{sys.executable}\nimport sys, time\nprint('started', flush=True)\ntry:\n    time.sleep(10)\n"
                     "except KeyboardInterrupt:\n    print('stopped')\n    sys.exit(130)\n")
     tool.chmod(0o755)
-    monkeypatch.setattr(web.sys, "executable", str(tool))  # runs "<tool> -m chromapi calibrate ..."
+    monkeypatch.setattr(tp.sys, "executable", str(tool))  # runs "<tool> -m chromapi calibrate ..."
     teleop, robot = _maintenance_teleop(monkeypatch)
     teleop._do("calibrate_servos")
     deadline = time.monotonic() + 5.0
@@ -303,13 +355,13 @@ def test_speed_over_100_percent_only_while_the_battery_is_not_low():
         class battery:
             level = None  # not read yet: no cap
 
-    teleop = web.Teleop(Robot(), web.WebInput(), hardware=True)
-    teleop.speed_scale = web.MAX_SPEED_SCALE
+    teleop = tp.Teleop(Robot(), tp.WebInput(), hardware=True)
+    teleop.speed_scale = tp.MAX_SPEED_SCALE
     teleop._cap_speed()
-    assert teleop.speed_scale == web.MAX_SPEED_SCALE
+    assert teleop.speed_scale == tp.MAX_SPEED_SCALE
     Robot.battery.level = OK
     teleop._cap_speed()
-    assert teleop.speed_scale == web.MAX_SPEED_SCALE
+    assert teleop.speed_scale == tp.MAX_SPEED_SCALE
     Robot.battery.level = LOW
     teleop._cap_speed()
     assert teleop.speed_scale == teleop.max_speed_scale == 1.0 and "capped at 100%" in teleop.status
@@ -357,7 +409,7 @@ def test_battery_moods_play_once_per_threshold_and_wait_for_the_emote():
         def flash(self, render, duration_s):
             self.flashes.append(duration_s)
 
-    teleop = web.Teleop(Robot(), web.WebInput(), hardware=True)
+    teleop = tp.Teleop(Robot(), tp.WebInput(), hardware=True)
     teleop.ring = Ring()
     Robot.battery.level = LOW
     teleop._check_battery()
@@ -365,7 +417,7 @@ def test_battery_moods_play_once_per_threshold_and_wait_for_the_emote():
     assert teleop.startup_mood() == "tired"  # starting low: tired instead of the scream...
     teleop._check_battery()
     assert teleop.ring.played == []  # ...and the threshold does not play it again
-    teleop = web.Teleop(Robot(), web.WebInput(), hardware=True)
+    teleop = tp.Teleop(Robot(), tp.WebInput(), hardware=True)
     teleop.ring = Ring()
     Robot.battery.level = OK
     assert teleop.startup_mood() == "scream"
@@ -460,31 +512,25 @@ def test_talkie_walkie_plays_the_chunks_then_closes(monkeypatch):
         def stop(self):
             self.stopped = True
 
-    class Robot:
-        loop_hz = 100.0
-        sound_volume = 0.25
-
-    teleop = web.Teleop(Robot(), web.WebInput(), hardware=True)
+    talkie = web.Talkie(StubLink(), {"volume": 0.25}, hardware=True)
     speaker = Speaker()
-    monkeypatch.setattr(teleop, "_open_speaker", lambda: speaker)
-    teleop.talk(np.array([16384, -32768], dtype="<i2").tobytes())
-    teleop.talk(b"\x00\x01\x02")  # odd length
-    teleop.talk(bytes(web.TALK_MAX_CHUNK + 2))  # too long
+    monkeypatch.setattr(talkie, "_open_speaker", lambda: speaker)
+    talkie.talk(np.array([16384, -32768], dtype="<i2").tobytes())
+    talkie.talk(b"\x00\x01\x02")  # odd length
+    talkie.talk(bytes(web.TALK_MAX_CHUNK + 2))  # too long
     assert len(speaker.chunks) == 1
     samples, rate = speaker.chunks[0]
     assert rate == web.TALK_RATE and samples.tolist() == pytest.approx([0.125, -0.25])
-    teleop._close_idle_talk()
+    talkie.close_idle()
     assert not speaker.stopped  # still talking
     monkeypatch.setattr(web, "TALK_IDLE_S", 0.0)
-    teleop._close_idle_talk()
-    assert speaker.stopped and teleop._talk_out is None
+    talkie.close_idle()
+    assert speaker.stopped and talkie._talk_out is None
 
 
 def test_the_first_page_drives_the_others_watch(tmp_path):
     """Two pages would fight over the robot: only the first one's commands count, until it leaves."""
-    teleop, web_input = StubTeleop(), web.WebInput()
-    access = web.Access(tmp_path / "access.json")
-    app, socketio = web.build_server(teleop, web_input, None, tmp_path, lambda: {}, access)
+    w, app, socketio = _server(tmp_path)
     first, second = app.test_client(), app.test_client()
     assert first.post("/auth/setup", json={"code": "123456"}).status_code == 200
     assert second.post("/auth/login", json={"code": "123456"}).status_code == 200
@@ -499,11 +545,11 @@ def test_the_first_page_drives_the_others_watch(tmp_path):
     watcher.emit("axes", {"ly": -1.0})
     pilot.emit("axes", {"ly": 0.5})
     pilot.emit("action", {"name": "kick"})
-    assert teleop.actions == ["kick"] and web_input.read()["ly"] == 0.5
+    assert w.link.calls == [("set_axes", {"ly": 0.5}), ("request", "kick")]
     pilot.disconnect()  # the pilot leaves: its sticks are centred, the watcher takes over
-    assert web_input.read()["ly"] == 0.0 and role(watcher) == {"pilot": True, "watchers": 0}
+    assert ("release_axes",) in w.link.calls and role(watcher) == {"pilot": True, "watchers": 0}
     watcher.emit("action", {"name": "greet"})
-    assert teleop.actions == ["kick", "greet"]
+    assert w.link.calls[-1] == ("request", "greet")
 
 
 class _Body:
@@ -566,7 +612,7 @@ def test_dizzy_comet_turns_with_the_chassis():
         def play_move(self, move):
             pass
 
-    teleop = web.Teleop(Robot(), web.WebInput(), hardware=True)
+    teleop = tp.Teleop(Robot(), tp.WebInput(), hardware=True)
     teleop.ring = Ring()
     teleop._emote_refusal = lambda: None  # standing still, level
     teleop._play_mood("dizzy")
@@ -603,26 +649,26 @@ def test_listening_shows_on_the_ring_and_is_one_way_at_a_time(monkeypatch):
         def stop(self):
             pass
 
-    class Robot:
-        loop_hz, config = 100.0, {"audio": {"mic_gain": 30.0}}
-        sound_volume = 0.25
+    def ring_lit():
+        return [c[1] for c in link.calls if c[0] == "ring_listening"][-1]
 
     monkeypatch.setattr(audio, "MicStream", Mic)
-    teleop = web.Teleop(Robot(), web.WebInput(), hardware=True)
-    monkeypatch.setattr(teleop, "_open_speaker", lambda: Speaker())
-    assert teleop.listen_start(lambda chunk: None) and teleop.ring.listening and opened[0].gain == 30.0
-    teleop.talk(bytes(64))  # the pilot talks: listening stops
-    assert opened[0].stopped and not teleop.ring.listening
-    assert teleop.listen_start(lambda chunk: None) and len(opened) == 1  # asked while talking: held back
-    teleop._talk_last -= web.TALK_IDLE_S + 0.1
-    teleop._close_idle_talk()  # the speaker went quiet: listening comes back
-    assert len(opened) == 2 and teleop.ring.listening
-    teleop.talk(bytes(64))
-    teleop.listen_start(lambda chunk: None)
-    teleop.listen_stop()  # released before the speaker went quiet: nothing reopens
-    teleop._talk_last -= web.TALK_IDLE_S + 0.1
-    teleop._close_idle_talk()
-    assert len(opened) == 2 and not teleop.ring.listening
+    link = StubLink()
+    talkie = web.Talkie(link, {"mic_gain": 30.0}, hardware=True)
+    monkeypatch.setattr(talkie, "_open_speaker", lambda: Speaker())
+    assert talkie.listen_start(lambda chunk: None) and ring_lit() and opened[0].gain == 30.0
+    talkie.talk(bytes(64))  # the pilot talks: listening stops
+    assert opened[0].stopped and not ring_lit()
+    assert talkie.listen_start(lambda chunk: None) and len(opened) == 1  # asked while talking: held back
+    talkie._talk_last -= web.TALK_IDLE_S + 0.1
+    talkie.close_idle()  # the speaker went quiet: listening comes back
+    assert len(opened) == 2 and ring_lit()
+    talkie.talk(bytes(64))
+    talkie.listen_start(lambda chunk: None)
+    talkie.listen_stop()  # released before the speaker went quiet: nothing reopens
+    talkie._talk_last -= web.TALK_IDLE_S + 0.1
+    talkie.close_idle()
+    assert len(opened) == 2 and not ring_lit()
 
 
 def test_denoiser_removes_the_fan_and_keeps_the_voice():
@@ -723,7 +769,7 @@ def test_gamepad_drives_the_teleop_and_hands_back_to_the_page(tmp_path):
         torch = False
 
     pads = []
-    control = web.GamepadControl(str(device), lambda path: pads.append(Pad(path)) or pads[-1])
+    control = tp.GamepadControl(str(device), lambda path: pads.append(Pad(path)) or pads[-1])
     teleop = StubTeleop()
     teleop.awake, teleop.gait, teleop.mode, teleop.height, teleop.status = False, "trot", "turn", 0.0, ""
     teleop.robot, teleop.ring = Robot(), Ring()
@@ -734,24 +780,24 @@ def test_gamepad_drives_the_teleop_and_hands_back_to_the_page(tmp_path):
     control.poll(teleop, 10.0)
     pad = pads[-1]
     assert pad.colors == [IDLE_LED_RGB]  # lying down: the idle colour, not off
-    pad.user = UserInput(pressed={web.PAD_CROSS, web.PAD_L3, web.PAD_R2, web.PAD_L1}, held={"dpad_up"})
+    pad.user = UserInput(pressed={tp.PAD_CROSS, tp.PAD_L3, tp.PAD_R2, tp.PAD_L1}, held={"dpad_up"})
     control.poll(teleop, 10.1)
     assert teleop.actions == ["wake", "crawl"] and teleop.ring.torch
     assert pad.colors[-1] == web.led.PAD_MOOD_COLORS[web.led.MOODS[1].name]  # the chosen mood on the light bar
-    assert teleop.height == 2 * web.TICK_S * web.PAD_HEIGHT_RATE_MPS  # a long gap between polls: one capped step
+    assert teleop.height == 2 * tp.TICK_S * tp.PAD_HEIGHT_RATE_MPS  # a long gap between polls: one capped step
     teleop.height = 0.0
     for t in (10.11, 10.12, 10.13):  # D-pad up held: the height rises steadily, up to its limit
         control.poll(teleop, t)
-    assert teleop.height == pytest.approx(3 * 0.01 * web.PAD_HEIGHT_RATE_MPS, abs=1e-4)
-    teleop.height = web.HEIGHT_RANGE_M[1]
+    assert teleop.height == pytest.approx(3 * 0.01 * tp.PAD_HEIGHT_RATE_MPS, abs=1e-4)
+    teleop.height = tp.HEIGHT_RANGE_M[1]
     control.poll(teleop, 10.14)
-    assert teleop.height == web.HEIGHT_RANGE_M[1]
+    assert teleop.height == tp.HEIGHT_RANGE_M[1]
     assert "Circle plays it" in teleop.status
-    pad.user = UserInput(pressed={web.PAD_CIRCLE, web.PAD_SHARE}, held={"dpad_right"})
+    pad.user = UserInput(pressed={tp.PAD_CIRCLE, tp.PAD_SHARE}, held={"dpad_right"})
     control.poll(teleop, 10.2)
     assert teleop.actions[-2:] == [f"mood:{web.led.MOODS[1].name}", "show_battery"] and teleop.speed_scale == 1.25
     assert pad.colors[-1] == web.led.battery_color(80.0)
-    control.poll(teleop, 10.2 + web.PAD_FLASH_S)
+    control.poll(teleop, 10.2 + tp.PAD_FLASH_S)
     assert pad.colors[-1] == IDLE_LED_RGB  # the flash is over
 
     pad.user = UserInput(forward=0.8)
@@ -766,13 +812,13 @@ def test_gamepad_drives_the_teleop_and_hands_back_to_the_page(tmp_path):
     pad.gravity = (0.0, 1.0, 0.0)
     control.poll(teleop, 14.0)
     assert control.sticks["rx"] == control.sticks["ry"] == 0.0
-    a = web.PAD_TILT_FULL_RAD / 2
+    a = tp.PAD_TILT_FULL_RAD / 2
     pad.gravity = (0.0, math.cos(a), math.sin(a))  # tilted forward by half the full range
     control.poll(teleop, 14.1)
-    assert control.sticks["ry"] == pytest.approx(0.5 * web.PAD_TILT_SIGNS[0]) and control.sticks["rx"] == 0.0
+    assert control.sticks["ry"] == pytest.approx(0.5 * tp.PAD_TILT_SIGNS[0]) and control.sticks["rx"] == 0.0
     pad.gravity = (math.sin(2 * a), math.cos(2 * a), 0.0)
     control.poll(teleop, 14.2)
-    assert control.sticks["rx"] == pytest.approx(web.PAD_TILT_SIGNS[1]) and control.sticks["ry"] == 0.0
+    assert control.sticks["rx"] == pytest.approx(tp.PAD_TILT_SIGNS[1]) and control.sticks["ry"] == 0.0
     pad.user = UserInput(turn=0.5)  # the right stick touched: it leans alone, the tilt waits
     control.poll(teleop, 14.25)
     assert control.sticks["rx"] == -0.5 and control.sticks["ry"] == 0.0
@@ -790,7 +836,7 @@ def test_gamepad_drives_the_teleop_and_hands_back_to_the_page(tmp_path):
     control.poll(teleop, 30.0)
     assert pad.buzzes == [2] and "Controller battery low" in teleop.status  # once, not every check
 
-    pad.user = UserInput(held={web.PAD_START})
+    pad.user = UserInput(held={tp.PAD_START})
     for t in (40.0, 41.0, 42.0):
         control.poll(teleop, t)
     assert "power off" in teleop.status and "shutdown" not in teleop.actions
@@ -813,29 +859,6 @@ def test_every_mood_has_a_light_bar_colour():
     assert set(web.led.PAD_MOOD_COLORS) == set(web.led.MOODS_BY_NAME)
 
 
-def test_developer_mode_stops_the_app_without_powering_off(monkeypatch):
-    """The page's Developer mode: Chromapi lying and limp, app ending cleanly (the service leaves it stopped), no systemctl."""
-    calls = []
-
-    class Robot:
-        loop_hz = 100.0
-
-        def disconnect(self, disable_torque=False):
-            calls.append(("disconnect", disable_torque))
-
-    class Ring:
-        def stop(self):
-            calls.append("ring off")
-
-    monkeypatch.setattr(web.subprocess, "run", lambda *a, **k: calls.append("systemctl"))
-    teleop = web.Teleop(Robot(), web.WebInput(), hardware=True)
-    teleop.ring = Ring()
-    teleop.on_shutdown = calls.append  # the pages are told first, before lying down
-    teleop._do("quit")
-    assert teleop.shutting_down and "Developer mode" in teleop.status
-    assert calls == ["quit", "ring off", ("disconnect", True)]  # and no systemctl
-
-
 def test_resume_if_held_stands_up_only_when_the_servos_hold_torque():
     """Restarted within the firmware's hold, Chromapi is still up: the app wakes it up from there."""
     from types import SimpleNamespace
@@ -843,7 +866,7 @@ def test_resume_if_held_stands_up_only_when_the_servos_hold_torque():
     class Robot:
         loop_hz, backend, woken = 100.0, None, 0
         wake_up_duration_s = 0.0
-        state = SimpleNamespace(joint_loads={"tl_2": 0.0, "tl_3": 2.0})
+        state = SimpleNamespace(joint_loads={"tl_2": -40.0, "bl_3": 32.0})  # measured lying after Rest, torque off
 
         def get_state(self):
             return self.state
@@ -852,10 +875,10 @@ def test_resume_if_held_stands_up_only_when_the_servos_hold_torque():
             Robot.woken += 1
 
     robot = Robot()
-    teleop = web.Teleop(robot, web.WebInput(), hardware=True)
+    teleop = tp.Teleop(robot, tp.WebInput(), hardware=True)
     teleop.resume_if_held()
     assert not teleop.awake and Robot.woken == 0  # limp: lying down, untouched
-    robot.state = SimpleNamespace(joint_loads={"tl_2": -250.0, "tl_3": 120.0})
+    robot.state = SimpleNamespace(joint_loads={"tl_2": -128.0, "tl_3": 24.0})  # measured standing
     teleop.resume_if_held()
     assert teleop.awake and Robot.woken == 1 and "resumed" in teleop.status
 
@@ -884,7 +907,7 @@ def test_ring_colour_follows_the_chosen_idle_colour_and_goes_back():
 
 def test_lean_sticks_stay_in_a_circle():
     """A square-gated stick's diagonal leans no further than straight ahead."""
-    from chromapi.web.app import _in_circle
+    from chromapi.teleop import _in_circle
 
     assert _in_circle(1.0, 1.0) == pytest.approx((math.sqrt(0.5), math.sqrt(0.5)))
     assert _in_circle(0.3, -0.4) == (0.3, -0.4)
@@ -909,7 +932,7 @@ def test_dataset_moves_join_the_moods_menu(tmp_path):
         def play_mood(self, name, duration_s=0.0):
             self.played.append(name)
 
-    teleop = web.Teleop(Robot(), web.WebInput(), hardware=True)
+    teleop = tp.Teleop(Robot(), tp.WebInput(), hardware=True)
     teleop.ring = Ring()
     deadline = time.monotonic() + 5.0
     while "wiggle" not in teleop.extra_moves() and time.monotonic() < deadline:
@@ -917,4 +940,244 @@ def test_dataset_moves_join_the_moods_menu(tmp_path):
     assert teleop.extra_moves() == ["shrug", "wiggle"]  # not the moods, not greeting/kick
     for action in ("mood:wiggle", "mood:shrug", "mood:unknown"):
         teleop._do(action)
-    assert Ring.played == ["joy", web.DATASET_MOOD]  # asleep: the ring and sound only, no move
+    assert Ring.played == ["joy", tp.DATASET_MOOD]  # asleep: the ring and sound only, no move
+
+
+def test_wifi_settings_from_the_pilot_page_only(tmp_path):
+    """Scan, join and hotspot requests run off the socket's thread; a watcher cannot change the Wi-Fi."""
+    from chromapi.web import wifi as wifi_module
+    from test_wifi import FakeNmcli
+
+    w, app, socketio = _server(tmp_path)  # simulation: no Wi-Fi settings
+    first, second = app.test_client(), app.test_client()
+    assert first.post("/auth/setup", json={"code": "123456"}).status_code == 200
+    assert second.post("/auth/login", json={"code": "123456"}).status_code == 200
+    pilot = socketio.test_client(app, flask_test_client=first)
+    watcher = socketio.test_client(app, flask_test_client=second)
+
+    def wait_for(client, name):
+        for _ in range(100):
+            got = [m["args"][0] for m in client.get_received() if m["name"] == name]
+            if got:
+                return got[-1]
+            time.sleep(0.02)
+        return None
+
+    pilot.emit("wifi_scan", {"scan": True})
+    assert "robot only" in wait_for(pilot, "wifi_error")
+    fake = FakeNmcli()
+    w.wifi = wifi_module.Wifi(run=fake, password_path=tmp_path / "none")
+    pilot.emit("wifi_scan", {"scan": True})
+    reply = wait_for(pilot, "wifi_networks")
+    assert [n["ssid"] for n in reply["networks"]] == ["home", "cafe", "Neighbour: 5G"]
+    assert reply["hotspot"]["ssid"] == "chromapi-1a2b" and reply["hotspot"]["password"] is None
+    watcher.emit("wifi_connect", {"ssid": "cafe", "password": ""})
+    pilot.emit("wifi_connect", {"ssid": "x" * 40})
+    assert "1 to 32 bytes" in wait_for(pilot, "wifi_error")
+    assert not any(c[:2] == ["connection", "add"] for c in fake.calls)  # neither the watcher nor a bad name
+    pilot.emit("wifi_connect", {"ssid": "cafe", "password": ""})
+    for _ in range(100):
+        if w.wifi.state["ssid"] == "cafe":
+            break
+        time.sleep(0.02)
+    assert w.wifi.state["mode"] == "client" and w.wifi.state["ssid"] == "cafe"
+
+
+def test_video_stream_of_a_vanished_page_ends(tmp_path):
+    """A page gone without closing (Wi-Fi changed) must not stay counted as watching: TCP_USER_TIMEOUT on its stream."""
+    import socket as socket_module
+
+    class Sock:
+        def __init__(self):
+            self.options = {}
+
+        def setsockopt(self, level, name, value):
+            self.options[(level, name)] = value
+
+    class Camera:
+        viewers = 0
+
+        def mjpeg(self):
+            yield b"--frame\r\n"
+
+    _, app, _ = _server(tmp_path, camera=Camera())
+    http = app.test_client()
+    assert http.post("/auth/setup", json={"code": "123456"}).status_code == 200
+    sock = Sock()
+    assert http.get("/video_feed", environ_base={"werkzeug.socket": sock}).status_code == 200
+    assert sock.options[(socket_module.IPPROTO_TCP, socket_module.TCP_USER_TIMEOUT)] == int(web.STREAM_DEAD_S * 1000)
+
+
+def test_a_vanished_pilot_is_dropped_within_about_20_s(tmp_path):
+    """Socket.IO notices a page gone without closing after ping_interval + ping_timeout."""
+    _, _, socketio = _server(tmp_path)
+    eio = socketio.server.eio
+    assert eio.ping_interval + eio.ping_timeout <= 20
+
+
+
+
+def test_the_ring_starts_and_stops_from_any_thread():
+    """chromapid's greeting starts the ring while a script taking control stops it: never a crash, one renderer."""
+    from chromapi.media import led
+
+    class Robot:
+        def set_led_bulk(self, colors):
+            pass
+
+        def set_led_all(self, r, g, b):
+            pass
+
+    ring = led.LedRing(Robot())
+    errors, others = [], set(threading.enumerate())  # other tests' rings may still render
+
+    def flip(start_first):
+        try:
+            for _ in range(200):
+                (ring.start if start_first else ring.stop)()
+                (ring.stop if start_first else ring.start)()
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=flip, args=(first,)) for first in (True, False)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    ring.start()
+    ring.start()
+    assert not errors and sum(t.name == "chromapi-led" for t in set(threading.enumerate()) - others) == 1
+    ring.stop()
+
+
+def test_page_actions_reach_chromapid_without_a_false_down_note(monkeypatch):
+    """chromapid queues an action and answers None: not "down" (seen on the robot: every button showed the note,
+    and Power off ran systemctl before chromapid laid Chromapi down). Down for real: the note, and the web powers off."""
+    from types import SimpleNamespace
+
+    ran = []
+    monkeypatch.setattr(web.subprocess, "run", lambda cmd, **kw: ran.append(cmd) or SimpleNamespace(returncode=0))
+    link = StubLink()
+    w = web.Web(link, hardware=True)
+    for action in ("rest", "wake", "shutdown"):
+        w.action(action)
+    assert [c[:2] for c in link.calls] == [("request", "rest"), ("request", "wake"), ("request", "shutdown")]
+    assert w._note != web.DAEMON_DOWN_STATUS and not ran
+    link.up = False
+    w.action("wake")
+    assert w._note == web.DAEMON_DOWN_STATUS
+    w.action("shutdown")
+    assert ran == [["systemctl", "--no-ask-password", "poweroff"]]
+
+
+def test_the_ring_colour_is_kept_for_the_next_start(tmp_path):
+    """The colour chosen in the page comes back when chromapid restarts; the default forgets it."""
+    from types import SimpleNamespace
+
+    from chromapi.media import led
+
+    path = tmp_path / "calibration.yaml"
+    path.write_text("imu:\n  x: 1\n")  # a calibration: kept around the colour
+
+    def start():  # a new chromapid: the module's default, then the saved colour
+        led.set_idle_color(None)
+        return tp.Teleop(SimpleNamespace(loop_hz=100.0), tp.WebInput(), hardware=False, calibration_path=path)
+
+    start().set_ring_color([10, 20, 30])
+    assert start() and led.idle_color() == (10, 20, 30)
+    start().set_ring_color(rainbow=True)
+    assert start() and led._rainbow
+    start().set_ring_color()
+    assert "ring" not in path.read_text() and "imu" in path.read_text() and start() and led.idle_color() == led.IDLE
+
+
+@pytest.mark.skipif(not shutil.which("openssl"), reason="needs openssl")
+def test_plain_http_to_the_https_port_is_redirected(tmp_path):
+    """An old http:// link gets a 301 to https:// (same host, port and path); TLS still works, the server goes on."""
+    import http.client
+    import socket as socket_module
+    import ssl
+
+    from chromapi.web.access import tls_certificate, tls_context
+
+    certificate = tls_certificate(tmp_path / "tls")
+    _, app, socketio = _server(tmp_path)
+    with socket_module.socket() as s:
+        s.bind(("localhost", 0))
+        port = s.getsockname()[1]
+    threading.Thread(target=lambda: socketio.run(app, host="localhost", port=port, use_reloader=False,
+                                                 allow_unsafe_werkzeug=True, log_output=False,
+                                                 ssl_context=tls_context(certificate)), daemon=True).start()
+    insecure = ssl._create_unverified_context()
+
+    def https_status():
+        conn = http.client.HTTPSConnection("localhost", port, timeout=5, context=insecure)
+        conn.request("GET", "/")
+        return conn.getresponse().status
+
+    assert _until(lambda: _try(https_status) is not None, 10.0)
+    for _ in range(2):  # the server keeps accepting after a redirect
+        plain = http.client.HTTPConnection("localhost", port, timeout=5)
+        plain.request("GET", "/gallery?x=1", headers={"Host": f"chromapi-1a2b.local:{port}"})
+        reply = plain.getresponse()
+        assert reply.status == 301 and reply.getheader("Location") == f"https://chromapi-1a2b.local:{port}/gallery?x=1"
+        assert https_status() in (200, 302)
+    with socket_module.create_connection(("localhost", port), timeout=5) as raw:  # a Host no browser sends
+        raw.sendall(b"GET / HTTP/1.1\r\nHost: evil.com/x?<script>\r\n\r\n")
+        assert raw.recv(100).startswith(b"HTTP/1.1 400")  # nothing of a bad Host goes back in a header
+
+
+def _try(call):
+    try:
+        return call()
+    except OSError:
+        return None
+
+
+def test_settings_go_back_to_the_defaults(tmp_path):
+    """A calibration section removed (the others kept), taken at once; refused standing; the ring's colour too."""
+    from types import SimpleNamespace
+
+    import yaml
+
+    from chromapi.media import led
+
+    calibration = tmp_path / "calibration.yaml"
+    calibration.write_text(yaml.safe_dump({"servos": {"zero_offset_steps": {"tl_1": 40}}, "imu": {"x": 1}}))
+    robot = SimpleNamespace(loop_hz=100.0, torque_on=True, backend=None)
+    teleop = tp.Teleop(robot, tp.WebInput(), hardware=True, calibration_path=calibration)
+    teleop.forget_settings("servos")
+    assert "lay Chromapi down" in teleop.status and "servos" in calibration.read_text()
+    robot.torque_on = False
+    teleop.forget_settings("servos")
+    assert yaml.safe_load(calibration.read_text()) == {"imu": {"x": 1}} and "calibrate again" in teleop.status
+    teleop.set_ring_color([1, 2, 3])
+    teleop.forget_settings("imu")
+    assert yaml.safe_load(calibration.read_text()) == {"ring": {"rgb": [1, 2, 3], "rainbow": False}}
+    teleop.forget_settings("ring")
+    assert not calibration.exists() and led.idle_color() == led.IDLE
+    with pytest.raises(ValueError):
+        teleop.forget_settings("access")
+
+
+def test_the_quick_wheel_is_chosen_among_the_emotes_and_kept(tmp_path):
+    """Existing emotes, each once, in the chosen order (in pages), back after a restart; others refused; None: the default."""
+    from types import SimpleNamespace
+
+    path = tmp_path / "calibration.yaml"
+
+    def start():
+        return tp.Teleop(SimpleNamespace(loop_hz=100.0), tp.WebInput(), hardware=False, calibration_path=path)
+
+    teleop = start()
+    assert teleop.wheel == tp.DEFAULT_WHEEL  # before any choice
+    teleop.set_wheel(["mood:sad", "kick_right", "mood:sad"])
+    assert start().wheel == ["mood:sad", "kick_right"]  # each once, kept across a restart
+    every = list(tp.MOVE_EMOTES) + [f"mood:{m.name}" for m in web.led.MOODS]  # more than a page: pages
+    teleop.set_wheel(every)
+    assert start().wheel == every
+    for bad in (["mood:nope"], ["rest"], "greet"):
+        with pytest.raises(ValueError):
+            teleop.set_wheel(bad)
+    teleop.set_wheel(None)
+    assert start().wheel == tp.DEFAULT_WHEEL and not path.exists()

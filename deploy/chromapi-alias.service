@@ -1,5 +1,5 @@
 # chromapi.local as an alias of this robot: see chromapi-alias.sh.
-# Installed as /etc/systemd/system/chromapi-alias.service by setup_rpi.sh.
+# Installed as /etc/systemd/system/chromapi-alias.service by deploy/install_system.sh.
 [Unit]
 Description=Chromapi alias chromapi.local (mDNS)
 After=avahi-daemon.service network-online.target

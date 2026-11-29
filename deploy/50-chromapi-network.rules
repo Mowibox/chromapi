@@ -1,0 +1,14 @@
+// Let the chromapi@ service drive NetworkManager without a password: the page's Settings > Wi-Fi scans, joins a network,
+// starts or leaves the robot's own Wi-Fi. Only outside a login session, as 50-chromapi-power.rules.
+// Installed as /etc/polkit-1/rules.d/50-chromapi-network.rules, for the users of the 'chromapi' group.
+polkit.addRule(function (action, subject) {
+    var network = [
+        "org.freedesktop.NetworkManager.network-control",          // connect, disconnect
+        "org.freedesktop.NetworkManager.settings.modify.system",   // add, delete a network
+        "org.freedesktop.NetworkManager.wifi.scan",
+        "org.freedesktop.NetworkManager.wifi.share.protected",     // the WPA2 hotspot
+    ];
+    if (network.indexOf(action.id) >= 0 && subject.isInGroup("chromapi") && !subject.session) {
+        return polkit.Result.YES;
+    }
+});

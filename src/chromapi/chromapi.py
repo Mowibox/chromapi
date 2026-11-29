@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Chromapi class for controlling a Chromapi robot.
 
-High-level SDK entry point: one :class:`Chromapi` object drives either the real robot (over
-the STM32 UART bridge, see :mod:`chromapi.hardware.motherboard_bridge`) or a MuJoCo
-simulation of it (``model/mjcf/scene.xml``).
+High-level SDK entry point: ``Chromapi()`` drives the robot (or simulation) of a running chromapid;
+``Chromapi(backend="hardware")`` or ``"mujoco"`` runs it in this process, as chromapid does.
 
 Standing is not the zero configuration
 ---------------------------------------
@@ -23,6 +22,7 @@ not what you want to power on into for locomotion. Because of this:
 from __future__ import annotations
 
 import importlib.metadata
+import inspect
 import logging
 import os
 import signal
@@ -43,6 +43,7 @@ from typing import (
     Set,
     Tuple,
     Union,
+    cast,
 )
 
 import numpy as np
@@ -89,6 +90,8 @@ STS3215_CENTER_STEP = 2048  # [step]
 SERVO_MISSING_CYCLES = 50
 #: After a reset (power-on, a flash) the firmware calibrates its IMU, so we wait a little before it answers anything [s].
 STM32_BOOT_WAIT_S = 10.0
+# At connect, every servo must answer once: a reply lost would leave its target at ZERO_POSE
+CONNECT_ALL_SERVOS_WAIT_S = 0.5
 _STEPS_PER_RAD = STS3215_STEPS_PER_REV / (2.0 * np.pi)  # [step.rad⁻¹]
 
 def sdk_version() -> str:
@@ -129,9 +132,8 @@ class RobotState:
 class RobotBackend(ABC):
     """What Chromapi needs from a hardware or simulated backend.
 
-    Interface implemented by both a real-servo controller 
-    and a MuJoCo/MeshCat one - keeping :class:`Chromapi` itself 
-    entirely backend-agnostic.
+    Implemented by the real robot (:class:`HardwareBackend`) and the MuJoCo simulation (:class:`MuJoCoBackend`),
+    keeping :class:`Chromapi` itself backend-agnostic.
     """
 
     @abstractmethod
@@ -202,6 +204,8 @@ class HardwareBackend(RobotBackend):
         self._answered: Set[str] = set()  # joints whose servo answered at least once
         self._missing_since: Dict[str, float] = {}  # [s] joints reported missing, since when
         self._id_map: Dict[str, int] = dict(servo_config["id_map"])
+        # Joints torqued by this program: a target switches an STS3215 back on, none is sent while all are off
+        self._torque_on: Set[str] = set()
         self._sign: Dict[str, int] = dict(servo_config["sign"])
         self._zero_offset: Dict[str, int] = dict(servo_config["zero_offset_steps"])  # [step]
         self._id_to_joint: Dict[int, str] = {v: k for k, v in self._id_map.items()}
@@ -272,6 +276,9 @@ class HardwareBackend(RobotBackend):
 
     def send_joint_targets(self, q: Dict[str, float]) -> bool:
         """Pack joint angles into the 12-servo raw-step frame and send SET_POSITIONS."""
+        if not self._torque_on:
+            return True  # limp: a target would switch the torque back on
+        # ponytail: SET_POSITIONS writes all 12, a joint released alone gets torqued again (needs a firmware mask)
         raw_steps = [STS3215_CENTER_STEP] * 12  # [step]
         for joint, angle in q.items():
             servo_id = self._id_map.get(joint)
@@ -338,6 +345,10 @@ class HardwareBackend(RobotBackend):
         """Switch STS3215 torque on the given joints."""
         target_joints = joints if joints is not None else K.JOINT_NAMES
         servo_ids = [self._id_map[j] for j in target_joints if j in self._id_map]
+        if enabled:
+            self._torque_on.update(target_joints)
+        else:
+            self._torque_on.difference_update(target_joints)
         if servo_ids:
             self._bridge.set_torque(enabled, servo_ids)
 
@@ -596,87 +607,6 @@ class MuJoCoBackend(RobotBackend):
             self._mujoco.mj_step(self._model, self._data)
 
 
-#: Where ``chromapi sim`` listens: this computer only. The key keeps other local programs out (pickled calls).
-SIM_ADDRESS = ("localhost", 7447)
-SIM_AUTHKEY = b"chromapi-sim"
-
-
-class SimClientBackend(RobotBackend):
-    """The simulation of another process (``chromapi sim``), standing in for the motherboard.
-
-    The script keeps the whole SDK (control loop, moves, walk); the simulation only runs the physics and
-    the viewer, and goes on when the script stops or restarts.
-    """
-
-    def __init__(self, address: Tuple[str, int] = SIM_ADDRESS) -> None:
-        """Where ``chromapi sim`` listens; nothing is opened before :meth:`connect`."""
-        self._address = address
-        self._conn: Any = None  # multiprocessing.connection.Connection once connected
-        self._lock = threading.Lock()  # one call at a time: the control loop and the script's thread share it
-
-    def connect(self) -> bool:
-        """Reach the simulation; False (logged) if ``chromapi sim`` is not running."""
-        from multiprocessing.connection import Client
-
-        try:
-            self._conn = Client(self._address, authkey=SIM_AUTHKEY)
-        except OSError:
-            logger.error("No simulation on %s:%d: start it first with 'chromapi sim'", *self._address)
-            return False
-        return True
-
-    def close(self) -> None:
-        """Leave the simulation running."""
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
-
-    def _call(self, name: str, *args: Any) -> Any:
-        """Run ``name(*args)`` in the simulation; None once it is closed."""
-        with self._lock:
-            if self._conn is None:
-                return None
-            try:
-                self._conn.send((name, args))
-                result = self._conn.recv()
-            except (EOFError, OSError):
-                logger.warning("The simulation was closed")
-                self._conn = None
-                return None
-        if isinstance(result, Exception):
-            raise result
-        return result
-
-    def send_joint_targets(self, q: Dict[str, float]) -> bool:
-        """Write the targets and step the simulation up to now."""
-        return bool(self._call("send_joint_targets", dict(q)))
-
-    def read_state(self) -> Optional[RobotState]:
-        """The simulated joint/IMU/contact state."""
-        result: Optional[RobotState] = self._call("read_state")
-        return result
-
-    def set_torque_enabled(self, enabled: bool, joints: Optional[Sequence[str]] = None) -> None:
-        """Forwarded (no-op in MuJoCo for now)."""
-        self._call("set_torque_enabled", enabled, None if joints is None else list(joints))
-
-    def set_led_all(self, r: int, g: int, b: int) -> None:
-        """Recolor the simulated ring."""
-        self._call("set_led_all", r, g, b)
-
-    def set_led(self, index: int, r: int, g: int, b: int) -> None:
-        """Forwarded (no-op in MuJoCo)."""
-        self._call("set_led", index, r, g, b)
-
-    def set_led_bulk(self, colors: Sequence[Tuple[int, int, int]]) -> None:
-        """Recolor the simulated ring (its mean color)."""
-        self._call("set_led_bulk", [tuple(c) for c in colors])
-
-    def is_alive(self) -> bool:
-        """False once the simulation was closed: the control loop then stops."""
-        return self._conn is not None
-
-
 # ========================================================================================
 # Move / behavior abstraction - the RL residual & scripted-motion extension point
 # ========================================================================================
@@ -752,6 +682,18 @@ def save_calibration(
     return path
 
 
+def forget_calibration(sections: Sequence[str], calibration_path: Union[str, Path] = USER_CALIBRATION_PATH) -> None:
+    """Remove ``sections`` (``"servos"``, ``"imu"``...) from the calibration file: the package defaults again."""
+    path = Path(calibration_path)
+    data = {k: v for k, v in _read_yaml(path).items() if k not in sections}
+    if not data:
+        path.unlink(missing_ok=True)
+        return
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(yaml.safe_dump(data, sort_keys=False))
+    os.replace(tmp, path)
+
+
 def _minimum_jerk(t01: float) -> float:
     """Minimum-jerk time-scaling s(t) in [0, 1] for a normalized time t01 in [0, 1] (zero vel/accel at ends)."""
     t01 = float(np.clip(t01, 0.0, 1.0))
@@ -769,20 +711,28 @@ class Chromapi:
 
     ::
 
-        with Chromapi(backend="mujoco") as robot:
+        with Chromapi() as robot:  # the robot, or the simulation: whichever chromapid runs
             robot.wake_up()
             robot.go_to_pose(body_rpy=(0.0, 0.1, 0.0))  # look down
             state = robot.get_state()
             robot.rest()
 
-    A background thread runs the control loop at ``config["control"]["loop_hz"]``: on every
-    tick it lets the active :class:`Move` (if any) update the joint targets, sends them to
-    the backend, and refreshes the latest :class:`RobotState`.
+    Without ``backend``: the robot of a running chromapid (see :mod:`chromapi.client`). With ``backend="hardware"``
+    or ``"mujoco"`` (advanced): the robot in this process, its control loop in a thread at ``loop_hz``.
     """
+
+    def __new__(cls, backend: Optional[str] = None, *args: Any, sim: bool = False, host: Optional[str] = None,
+                **kwargs: Any) -> "Chromapi":
+        """No ``backend``: the robot of a running chromapid (a :class:`~chromapi.client.RemoteChromapi`)."""
+        if backend is None or backend == "sim-server":  # "sim-server": its name before chromapid
+            from chromapi.client import RemoteChromapi
+
+            return cast("Chromapi", RemoteChromapi(sim=sim or backend == "sim-server", host=host))
+        return super().__new__(cls)
 
     def __init__(
         self,
-        backend: str = "hardware",
+        backend: Optional[str] = None,
         config_path: Union[str, Path] = DEFAULT_CONFIG_PATH,
         mjcf_path: Union[str, Path] = DEFAULT_MJCF_PATH,
         port: str = "/dev/ttyAMA0",
@@ -790,12 +740,17 @@ class Chromapi:
         launch_viewer: bool = False,
         key_callback: Optional[Callable[[int], None]] = None,
         follow_robot: bool = False,
+        sim: bool = False,
+        host: Optional[str] = None,
     ) -> None:
         """Build a Chromapi instance without connecting yet (see :meth:`connect`).
 
         Args:
-            backend: ``"hardware"`` (real robot over UART), ``"mujoco"`` (simulation in this process) or
-                ``"sim-server"`` (the simulation of ``chromapi sim``, running in another terminal).
+            backend: ``"hardware"`` (real robot over UART) or ``"mujoco"`` (simulation in this process). None (the
+                default): the running chromapid instead (see the class documentation), and the other arguments
+                but ``sim`` do not apply.
+            sim: Without ``backend``: the simulation of this computer, started if none runs.
+            host: Without ``backend``: the robot at this address on the network (``"chromapi-xxxx.local"``, an IP).
             config_path: Path to ``config.yaml`` (servo ID map, control-loop frequency, ...),
                 with :data:`USER_CALIBRATION_PATH` merged over it.
             mjcf_path: MJCF scene to load for the ``"mujoco"`` backend.
@@ -838,10 +793,8 @@ class Chromapi:
                 key_callback=key_callback,
                 follow_robot=follow_robot,
             )
-        elif backend == "sim-server":
-            self.backend = SimClientBackend()
         else:
-            raise ValueError(f"Unknown backend {backend!r}, expected 'hardware', 'mujoco' or 'sim-server'")
+            raise ValueError(f"Unknown backend {backend!r}, expected 'hardware' or 'mujoco' (or none: chromapid)")
 
         self.battery = Battery(self.config["battery"])
         self._battery_level: Optional[str] = None
@@ -854,6 +807,7 @@ class Chromapi:
         self._walk_move: Optional["WalkMove"] = None
         self._stop_event = threading.Event()
         self._loop_thread: Optional[threading.Thread] = None
+        self.torque_on = False  # as last commanded (enable_motors / disable_motors); False until then
 
     def connect(self) -> bool:
         """Open the backend connection and start the background control loop."""
@@ -863,9 +817,16 @@ class Chromapi:
             return False
 
         state = self.backend.read_state()
+        deadline = time.monotonic() + CONNECT_ALL_SERVOS_WAIT_S  # [s]
+        while (state is None or len(state.joint_positions) < len(K.JOINT_NAMES)) and time.monotonic() < deadline:
+            time.sleep(0.01)
+            state = self.backend.read_state() or state
         with self._targets_lock:
             if state is not None and state.joint_positions:
                 self._current_targets.update(state.joint_positions)
+                unread = sorted(set(K.JOINT_NAMES) - set(state.joint_positions))
+                if unread:
+                    logger.warning("Servos %s not answering: held at ZERO_POSE until they do", unread)
             else:
                 logger.warning(
                     "Could not read initial joint state - holding the built-in ZERO_POSE "
@@ -907,6 +868,7 @@ class Chromapi:
                 return
         if disable_torque:
             self.backend.set_torque_enabled(False)
+            self.torque_on = False
         self.backend.close()
         self._connected = False
 
@@ -1087,6 +1049,12 @@ class Chromapi:
         with self._query_lock:
             return self._query_solver().forward_kinematics(q)
 
+    def body_height(self) -> float:
+        """Hip-to-foot drop [m] of the joint targets, mean of the 4 legs (the walk's ``body_height``)."""
+        q = self.get_joint_positions()
+        with self._query_lock:
+            return self._query_solver().body_height(q)
+
     def inverse_kinematics(self, feet: Dict[str, Sequence[float]]) -> Dict[str, float]:
         """Joint angles [rad] placing each foot of ``feet`` (leg -> (x, y, z) [m], chassis frame); the others stay.
 
@@ -1264,7 +1232,7 @@ class Chromapi:
                 ``pattern``.
 
         Returns:
-            The active :class:`~chromapi.locomotion.gait.WalkMove`
+            The active :class:`~chromapi.locomotion.gait.WalkMove` (None in a script through chromapid: it stays there)
 
         Raises:
             RuntimeError: Starting to walk with the battery under ``critical_percent``. An ongoing walk
@@ -1391,12 +1359,24 @@ class Chromapi:
     # -- motors / LEDs ----------------------------------------------------------------
 
     def enable_motors(self, joints: Optional[Sequence[str]] = None) -> None:
-        """Enable actuator torque (STS3215 ``TORQUE_SWITCH``) on the given joints (default: all)."""
+        """Enable actuator torque (STS3215 ``TORQUE_SWITCH``) on the given joints (default: all), where they are.
+
+        Their targets become the measured angles first: limp, a leg moves (by hand, under its weight) away from its last
+        target, and the servo would jump back to it at full speed when the torque comes on.
+        """
+        state = self.get_state()
+        if state is not None and state.joint_positions:
+            with self._targets_lock:
+                for joint in joints if joints is not None else K.JOINT_NAMES:
+                    if joint in state.joint_positions:
+                        self._current_targets[joint] = state.joint_positions[joint]
         self.backend.set_torque_enabled(True, joints)
+        self.torque_on = True
 
     def disable_motors(self, joints: Optional[Sequence[str]] = None) -> None:
         """Disable actuator torque on the given joints (default: all) - motors go limp."""
         self.backend.set_torque_enabled(False, joints)
+        self.torque_on = joints is not None and self.torque_on  # some joints still held
 
     def set_led_all(self, r: int, g: int, b: int) -> None:
         """Set every ring LED to one RGB color."""
@@ -1444,6 +1424,11 @@ class Chromapi:
             self._active_move = None
         if move is not None:
             move.on_stop()
+
+
+# help(Chromapi), IDEs and the API reference show __init__'s arguments, not __new__'s (*args, **kwargs)
+_init = inspect.signature(Chromapi.__init__)
+setattr(Chromapi, "__signature__", _init.replace(parameters=list(_init.parameters.values())[1:], return_annotation=_init.empty))
 
 
 class _InterpolationMove(Move):

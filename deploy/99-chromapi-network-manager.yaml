@@ -1,0 +1,6 @@
+# Chromapi: NetworkManager runs the network (the page's Wi-Fi settings, the robot's own Wi-Fi of chromapi-wifi.sh).
+# The networks themselves stay in the other files (cloud-init, network-config). Installed by install_system.sh as
+# /etc/netplan/99-chromapi-network-manager.yaml (last: its renderer wins), kept by clean_image.sh.
+network:
+  version: 2
+  renderer: NetworkManager

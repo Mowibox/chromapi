@@ -1,5 +1,7 @@
 """Assembly step of ``chromapi motors setup --id N``, on a fake bus."""
 
+import pytest
+
 from chromapi.utils import setup_motors as sm
 
 
@@ -25,6 +27,12 @@ class Bus:
 
 
 IDS = list(range(1, 13))
+
+
+@pytest.fixture(autouse=True)
+def no_waits(monkeypatch):
+    """The servos' settling pauses: nothing to wait for on a fake bus."""
+    monkeypatch.setattr(sm.time, "sleep", lambda s: None)
 
 
 def test_assembly_from_12_down_to_1():

@@ -21,6 +21,19 @@ sudo apt-get update
 # stm32flash, gpiod: firmware flash. libportaudio2, alsa-utils: audio. bluez: controller. avahi: <hostname>.local and
 # chromapi.local. openssl: HTTPS certificate. iw: Wi-Fi power saving.
 sudo apt-get install -y git python3-venv stm32flash gpiod libportaudio2 alsa-utils bluez avahi-daemon avahi-utils openssl iw
+# network-manager, dnsmasq-base: the page's Wi-Fi settings and the robot's own Wi-Fi (its DHCP). Not started now
+# (policy-rc.d): it would take the Wi-Fi from systemd-networkd and drop the SSH session this set-up may run in. It takes
+# it at the reboot, with the networks of netplan (99-chromapi-network-manager.yaml, below).
+if ! systemctl is-active --quiet NetworkManager && [ ! -e /usr/sbin/policy-rc.d ]; then
+    printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
+    sudo chmod 755 /usr/sbin/policy-rc.d
+    trap 'sudo rm -f /usr/sbin/policy-rc.d' EXIT
+    sudo apt-get install -y network-manager dnsmasq-base
+    sudo rm -f /usr/sbin/policy-rc.d
+    trap - EXIT
+else
+    sudo apt-get install -y network-manager dnsmasq-base
+fi
 # vcgencmd (support report only): optional
 sudo apt-get install -y libraspberrypi-bin || echo "libraspberrypi-bin not available: the support report has no vcgencmd"
 
@@ -75,16 +88,6 @@ sudo groupadd -f chromapi
 # dialout: serial port. gpio: PWM, flash. plugdev, input: controller. video: camera. audio. chromapi: power off.
 sudo usermod -aG dialout,gpio,plugdev,input,video,audio,chromapi "$USER"
 
-step "udev, polkit and ALSA"
-sudo rm -f /etc/udev/rules.d/99-pwm.rules  # older name of 99-chromapi-pwm.rules
-sudo install -m 644 "$DEPLOY/99-chromapi-pwm.rules" "$DEPLOY/99-chromapi-gamepad.rules" /etc/udev/rules.d/
-# Wi-Fi power saving delays packets (~100 ms): the page's sticks stutter
-echo 'ACTION=="add", SUBSYSTEM=="net", KERNEL=="wlan*", RUN+="/usr/sbin/iw dev %k set power_save off"' \
-    | sudo tee /etc/udev/rules.d/70-chromapi-wifi-powersave.rules >/dev/null
-sudo udevadm control --reload-rules && sudo udevadm trigger
-sudo install -m 644 "$DEPLOY/50-chromapi-power.rules" /etc/polkit-1/rules.d/
-sudo install -m 644 "$DEPLOY/asound.conf" /etc/asound.conf
-
 step "Python ($VENV)"
 [ -x "$VENV/bin/python" ] || python3 -m venv "$VENV"
 "$VENV/bin/pip" install --upgrade pip
@@ -93,20 +96,9 @@ mkdir -p "$HOME/.local/bin" && ln -sf "$VENV/bin/chromapi" "$HOME/.local/bin/chr
 ACTIVATE="source $VENV/bin/activate  # chromapi: python3 is the venv's (setup_rpi.sh)"
 grep -qxF "$ACTIVATE" "$HOME/.bashrc" 2>/dev/null || echo "$ACTIVATE" >> "$HOME/.bashrc"  # at next login
 
-step "Services"
-sudo install -m 644 "$DEPLOY/chromapi-audio-keepalive.service" /etc/systemd/system/
-sudo install -m 755 "$DEPLOY/chromapi-audio-check.sh" /usr/local/sbin/chromapi-audio-check  # its ExecStartPre
-for unit in chromapi@.service chromapi-fan@.service; do  # the venv's Python instead of the system one
-    sed "s|/usr/bin/python3|$VENV/bin/python|g" "$DEPLOY/$unit" | sudo tee "/etc/systemd/system/$unit" >/dev/null
-done
-# At each boot: default hostname -> chromapi-xxxx, network-config edited on a PC applied, missing SSH host keys made
-sudo install -m 755 "$DEPLOY/chromapi-boot.sh" /usr/local/sbin/chromapi-boot
-sudo install -m 644 "$DEPLOY/chromapi-boot.service" /etc/systemd/system/
-# chromapi.local alias
-sudo install -m 755 "$DEPLOY/chromapi-alias.sh" /usr/local/sbin/chromapi-alias
-sudo install -m 644 "$DEPLOY/chromapi-alias.service" /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable chromapi-boot chromapi-alias chromapi-audio-keepalive "chromapi-fan@$USER" "chromapi@$USER" avahi-daemon
+step "System files: services, udev, polkit, ALSA, network (deploy/install_system.sh, again after each update)"
+# NetworkManager takes the Wi-Fi at the reboot: the one in use (and this SSH session) stays up until then
+sudo bash "$DEPLOY/install_system.sh" "$USER" "$VENV" "$REPO"
 # No unattended apt upgrade
 sudo systemctl disable --now unattended-upgrades apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
 # Stay on Ubuntu 24.04 LTS

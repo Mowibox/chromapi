@@ -65,10 +65,8 @@ def clearance_pose(joint: str) -> Dict[str, float]:
         for any_leg in K.LEG_NAMES:
             pose[f"{any_leg}_3"] += HIP_SWEEP_TIBIA_LIFT_RAD
     else:
-        for i in ("1", "2", "3"):
+        for i in ("1", "2") if index == "2" else ("1", "2", "3"):  # a femur's tibia: folded by _tibia_follows_femur
             pose[f"{leg}_{i}"] = 0.0
-        if index == "2":
-            pose[f"{leg}_3"] = TIBIA_FEMUR_DOWN_RAD
     return pose
 
 
@@ -133,12 +131,12 @@ def _decode_load(raw: int) -> int:
 
 
 def _read_present_position(bridge: BridgeClient, servo_id: int) -> Optional[int]:
-    """Read the Present Position register, returning None on timeout."""
+    """Read the Present Position register, returning None when the servo does not answer."""
     return bridge.read_servo_register(servo_id, REG_PRESENT_POSITION, 2)
 
 
 def _read_load_magnitude(bridge: BridgeClient, servo_id: int) -> Optional[int]:
-    """Read the Present Load register, returning None on timeout."""
+    """Read the Present Load register, returning None when the servo does not answer."""
     raw = bridge.read_servo_register(servo_id, REG_PRESENT_LOAD, 2)
     if raw is None:
         return None
@@ -370,6 +368,7 @@ def main() -> None:
         sys.exit(1)
 
     accepted: Dict[str, int] = {}
+    failed: List[str] = []
     try:
         for joint in targets:
             servo_id = id_map[joint]
@@ -383,6 +382,7 @@ def main() -> None:
                 )
             except RuntimeError as e:
                 print(f"    [FAIL] {e}")
+                failed.append(joint)
                 continue
 
             offset = result.center_step - STS3215_CENTER_STEP
@@ -425,7 +425,8 @@ def main() -> None:
         return
 
     path = save_calibration({"servos": {"zero_offset_steps": accepted}}, args.calibration)
-    print(f"\n[OK] {path} updated.")
+    # The web app shows this last line: a partial calibration must not read as a full one
+    print(f"\n[OK] {path} updated" + (f", but {', '.join(failed)} failed: run again." if failed else "."))
 
 
 if __name__ == "__main__":

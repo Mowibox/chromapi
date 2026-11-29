@@ -8,8 +8,8 @@
 # afterwards (no Wi-Fi,
 # no SSH key, password locked): take the card out and copy it on a PC before it boots again (see the end).
 # Made again at the image's first boot: SSH host keys, hostname and chromapi-name.txt (chromapi-boot), machine-id
-# (systemd), user, password, SSH key and Wi-Fi from Raspberry Pi Imager (cloud-init), access code, session key and
-# HTTPS certificate (chromapi).
+# (systemd), user, password, SSH key and Wi-Fi from Raspberry Pi Imager (cloud-init), the robot's own Wi-Fi and
+# chromapi-hotspot.txt (chromapi-wifi), access code, session key and HTTPS certificate (chromapi).
 set -euo pipefail
 
 [ "$(id -u)" -ne 0 ] || { echo "Run as the robot's user, not root (sudo is called when needed)." >&2; exit 1; }
@@ -28,7 +28,7 @@ echo "This removes the Wi-Fi, SSH keys, password, calibration, gamepad pairing a
 read -rp "Type 'clean' to go on: " answer
 [ "$answer" = clean ] || { echo "Nothing done."; exit 1; }
 
-sudo systemctl stop "chromapi@$USER" "chromapi-fan@$USER" 2>/dev/null || true  # they write ~/.config/chromapi
+sudo systemctl stop "chromapi@$USER" "chromapid@$USER" "chromapi-fan@$USER" 2>/dev/null || true  # they write ~/.config/chromapi
 
 # This robot's own data: access code, session key, TLS key, calibration, recordings, reports, history, caches
 rm -rf "$HOME/.config/chromapi" "$HOME/chromapi_recordings" "$HOME"/chromapi_report_*.txt "$HOME/.ssh" \
@@ -43,9 +43,12 @@ echo chromapi | sudo tee /etc/hostname >/dev/null
 sudo sed -i 's/^127\.0\.1\.1.*/127.0.1.1 chromapi/' /etc/hosts
 sudo rm -f "$BOOT/chromapi-name.txt"
 
-# Networks (Wi-Fi passwords) and cloud-init: it runs again at the first boot and reads Imager's files
+# Networks (Wi-Fi passwords) and cloud-init: it runs again at the first boot and reads Imager's files. Kept: the
+# renderer (99-chromapi-network-manager.yaml). The robot's own Wi-Fi: its password and name are made again (chromapi-wifi)
 sudo cloud-init clean --logs --seed --machine-id --configs all
-sudo rm -f /etc/netplan/*.yaml /var/lib/chromapi/network-config.sha256
+sudo find /etc/netplan -name '*.yaml' ! -name 99-chromapi-network-manager.yaml -delete
+sudo rm -f /var/lib/chromapi/network-config.sha256 /var/lib/chromapi/hotspot-password /var/lib/chromapi/wifi-scan.txt \
+    "$BOOT/chromapi-hotspot.txt"
 sudo rm -rf /etc/NetworkManager/system-connections/*
 # Written back by chromapi-boot after the first boot: until then cloud-init may set the name of user-data
 sudo rm -f /etc/cloud/cloud.cfg.d/99-chromapi.cfg

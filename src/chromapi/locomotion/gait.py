@@ -575,6 +575,10 @@ class WalkMove(Move):
     def step(self, state: RobotState, command: MotorCommand, dt: float) -> None:
         """Advance the gait and write the resulting joint targets into ``command``."""
         del state  # unused - GaitEngine is pure dead reckoning
+        if self._blend_t < WALK_BLEND_S and self._blend_from is None:
+            self._blend_from = dict(command.target_angles)
+            # Start at the height the chassis stands at (another move may have left it anywhere), then ramp
+            self.gait.set_body_height(self.gait.kinematics.body_height(self._blend_from))
         dh = self.height_target - self.gait.params.body_height  # [m]
         if dh:
             step = BODY_HEIGHT_RATE_MPS * dt  # [m]
@@ -583,13 +587,12 @@ class WalkMove(Move):
             command.target_angles.update(self.gait.step(dt))
             return
         stance = self.gait.step(0.0)  # frozen until the pose has caught up
-        if self._blend_from is None:
-            self._blend_from = dict(command.target_angles)
-            if max(abs(q - self._blend_from.get(j, q)) for j, q in stance.items()) < _WALK_BLEND_SKIP_RAD:
+        start = self._blend_from or {}
+        if self._blend_t == 0.0:
+            if max(abs(q - start.get(j, q)) for j, q in stance.items()) < _WALK_BLEND_SKIP_RAD:
                 self._blend_t = WALK_BLEND_S
                 command.target_angles.update(stance)
                 return
         self._blend_t = min(self._blend_t + dt, WALK_BLEND_S)
         s = _minimum_jerk(self._blend_t / WALK_BLEND_S)
-        start = self._blend_from
         command.target_angles.update({j: start.get(j, q) + s * (q - start.get(j, q)) for j, q in stance.items()})

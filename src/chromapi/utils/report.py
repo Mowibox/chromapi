@@ -21,7 +21,7 @@ from chromapi.chromapi import USER_CALIBRATION_PATH
 
 _LAN_IP = re.compile(r"\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2})\b")
 
-BRIDGE_COMMANDS: List[List[str]] = [  # they open the serial port: not while a robot program holds it
+BRIDGE_COMMANDS: List[List[str]] = [  # they borrow the serial port (Chromapi lying down): the web app's report skips them
     [sys.executable, "-m", "chromapi", "version"],
     [sys.executable, "-m", "chromapi", "health"],
 ]
@@ -34,8 +34,9 @@ COMMANDS: List[List[str]] = [
     ["vcgencmd", "get_throttled"],  # under-voltage and throttling since boot
     ["vcgencmd", "measure_temp"],
     ["cat", str(USER_CALIBRATION_PATH)],
-    ["systemctl", "status", "--no-pager", "chromapi@*", "chromapi-audio-keepalive", "chromapi-fan@*"],
-    ["journalctl", "--no-pager", "-n", "300", "-u", "chromapi@*"],
+    ["systemctl", "status", "--no-pager", "chromapid@*", "chromapi@*", "chromapi-audio-keepalive", "chromapi-fan@*",
+     "chromapi-wifi"],
+    ["journalctl", "--no-pager", "-n", "300", "-u", "chromapid@*", "-u", "chromapi@*"],
     [sys.executable, "-m", "pip", "list"],
 ]
 

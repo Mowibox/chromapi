@@ -1,0 +1,16 @@
+# The robot's own Wi-Fi whenever no known network answers for 45 s, from the boot on: see chromapi-wifi.sh.
+# Installed as /etc/systemd/system/chromapi-wifi.service by deploy/install_system.sh.
+[Unit]
+Description=Chromapi Wi-Fi hotspot when no known network answers
+Wants=NetworkManager.service
+After=NetworkManager.service chromapi-boot.service
+
+[Service]
+# simple, not oneshot: it watches for as long as the robot is on, without holding the boot
+Type=simple
+ExecStart=/usr/local/sbin/chromapi-wifi
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

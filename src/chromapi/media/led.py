@@ -401,18 +401,24 @@ class LedRing:
         self._flash: Optional[Tuple[RenderFn, float]] = None  # (animation, until [s])
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._running = threading.Lock()  # start and stop come from several threads (chromapid's, a script's)
 
     def start(self) -> None:
-        """Start rendering."""
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._loop, name="chromapi-led", daemon=True)
-        self._thread.start()
+        """Start rendering (already rendering: nothing)."""
+        with self._running:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._loop, name="chromapi-led", daemon=True)
+            self._thread.start()
 
     def stop(self) -> None:
         """Stop rendering and turn the ring off."""
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
+        with self._running:
+            self._stop.set()
+            thread, self._thread = self._thread, None
+        if thread is not None:
+            thread.join(timeout=1.0)
         render_off(self.robot, 0.0)  # always sent, whatever the last frame was
 
     def set_persistent(self, render: RenderFn) -> None:

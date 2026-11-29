@@ -6,8 +6,9 @@ targets on every control-loop tick, here with the whole-body IK (:meth:`Kromatic
 
 Usage::
 
-    python examples/dance.py          # on the robot
-    python examples/dance.py --sim    # in MuJoCo simulation
+    python examples/dance.py          # the simulation if open (chromapi sim), else the robot
+
+The dance is a Move of this script: it runs here, its joint targets streamed to chromapid at the robot's loop rate.
 """
 
 import argparse
@@ -73,11 +74,10 @@ def rainbow(turns: float) -> list:
 def main() -> None:
     """Stand up, dance, lie down."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--sim", action="store_true", help="run in MuJoCo instead of on the robot")
     parser.add_argument("--duration", type=float, default=8.0, help="dance length [s]")
     args = parser.parse_args()
 
-    with Chromapi(backend="mujoco" if args.sim else "hardware", launch_viewer=args.sim) as robot:
+    with Chromapi() as robot:
         robot.wake_up(wait=True)
 
         x_reach, y_reach, height = WALK_POSTURE
@@ -87,13 +87,11 @@ def main() -> None:
         robot.play_sound(DEFAULT_CHROMAPI_SCREAM_PATH)
         robot.play_move(dance)
         while dance.t < args.duration:
-            if not args.sim:
-                robot.set_led_bulk(rainbow(dance.t / CIRCLE_S))  # one ring turn per trunk circle
+            robot.set_led_bulk(rainbow(dance.t / CIRCLE_S))  # one ring turn per trunk circle
             time.sleep(0.05)
 
         robot.go_to_pose(duration=0.5, x_reach=x_reach, y_reach=y_reach, reference_height=height, wait=True)
-        if not args.sim:
-            robot.set_led_all(0, 0, 0)
+        robot.set_led_all(0, 0, 0)
         robot.rest()
 
 

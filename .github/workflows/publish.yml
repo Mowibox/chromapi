@@ -1,6 +1,7 @@
 name: Publish to PyPI
 
-# Publish a GitHub release tagged like pyproject.toml's version (e.g. v1.0.1) to publish that version.
+# Publish a GitHub release tagged like pyproject.toml's version (e.g. v1.0.1) to publish that version. The tag must be
+# signed by a key of deploy/allowed_signers, or robots refuse the update
 on:
   release:
     types: [ published ]
@@ -30,6 +31,11 @@ jobs:
             echo "Tag ${GITHUB_REF_NAME} does not match pyproject.toml version ${version}"
             exit 1
           fi
+
+      - name: Check the tag is signed by a Chromapi maintainer
+        run: |
+          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          git -c gpg.ssh.allowedSignersFile=deploy/allowed_signers verify-tag "${GITHUB_REF_NAME}"
 
       - name: Build
         run: uv build
