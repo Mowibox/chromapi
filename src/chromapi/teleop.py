@@ -101,8 +101,8 @@ APP_CALLS = frozenset({"request", "set_axes", "release_axes", "set_speed", "set_
                        "set_ring_color", "ring_listening", "moods", "telemetry", "forget_settings", "set_wheel"})
 MOVE_EMOTES = ("greet", "kick_left", "kick_right")  # the page's moves; the moods are "mood:<name>"
 WHEEL_PAGE = 8  # emotes per page of the page's quick wheel (as many pages as it takes)
-DEFAULT_WHEEL = ["greet", "mood:happy", "mood:yes", "mood:no", "mood:surprised", "mood:dizzy", "mood:excited",
-                 "kick_left"]
+DEFAULT_WHEEL = ["mood:scream", "greet", "mood:happy", "mood:sad", "mood:angry", "mood:yes", "mood:no",
+                 "mood:scared"]
 #: Settings the page can reset to the defaults: what they are, for its status
 SETTINGS = {"servos": "Servo centers", "imu": "IMU tilt", "ring": "Ring colour"}
 

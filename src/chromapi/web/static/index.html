@@ -265,6 +265,7 @@ button.row:disabled { opacity: 0.45; cursor: default; }
   .video { aspect-ratio: 4 / 3; }
   .side { justify-content: flex-start; gap: 20px; }
   .side .buttons { flex-direction: row; gap: 8px; margin-top: 0; }
+  #b-menu { order: -1; }  /* in a row: menu first, emotes and wheel after */
   .stick-wrap { flex-direction: column-reverse; }
 }
 @media (orientation: landscape) and (max-height: 500px) {
@@ -352,9 +353,9 @@ button.row:disabled { opacity: 0.45; cursor: default; }
 
   <div class="side" id="side-r">
     <div class="buttons">
-      <button class="round" id="b-menu" aria-label="Menu"><svg class="i"><use href="#i-menu"/></svg></button>
       <button class="round" id="b-emotes" aria-label="Emotes"><svg class="i"><use href="#i-smile"/></svg></button>
       <button class="round" id="b-wheel" aria-label="Quick emotes"><svg class="i"><use href="#i-wheel"/></svg></button>
+      <button class="round" id="b-menu" aria-label="Menu"><svg class="i"><use href="#i-menu"/></svg></button>
     </div>
     <div class="stick-wrap"><span class="lbl" id="lbl-r">Turn</span><div class="stick" id="stick-r"><div class="knob"></div></div></div>
   </div>
