@@ -859,18 +859,22 @@ $('b-wheel-done').addEventListener('click', () => {
 $('b-wheel-default').addEventListener('click', () => {
   socket.emit('set_wheel', {emotes: null}); wheelDraft = null; showWheelDraft(); toast('Default quick wheel');
 });
+let restarting = false;  // the page reloads once the restarted robot answers again
 const goodbye = power => {
   hide();
+  restarting = power === 'reboot';
   $('goodbye-text').textContent = {reboot: 'Restarting…', shutdown: 'Powering off…'}[power];
+  $('goodbye-hint').textContent = restarting ? 'This page comes back by itself in about a minute.' : 'You can close this page.';
   $('goodbye').classList.add('show');
 };
+socket.on('connect', () => { if (restarting) location.reload(); });
 document.querySelectorAll('[data-power]').forEach(b => b.addEventListener('click', () => {
   action(b.dataset.power);
   goodbye(b.dataset.power);
 }));
 socket.on('goodbye', goodbye);
 const MAINT = {
-  update_sdk: ['Update Chromapi', 'Downloads and installs the latest Chromapi release, then restarts the robot. Keep Chromapi switched on until the update is over. If the release brings a newer firmware, Flash the firmware is offered next.'],
+  update_sdk: ['Update Chromapi', 'Downloads and installs the latest Chromapi release, then restarts the robot. Be sure Chromapi is switched on until the update is over.'],
   update_firmware: ['Flash the firmware', 'Installs the firmware shipped with this app. The servos go limp: keep the robot lying down and switched on until it is done.'],
   calibrate_servos: ['Calibrate the servos', 'Lift the robot so that no leg can touch anything: each joint sweeps its whole range, up to its mechanical stops. It takes a few minutes.'],
   calibrate_imu: ['Calibrate the IMU', 'Put the robot on a level floor and do not touch it for 5 seconds.'],
