@@ -80,14 +80,14 @@ chromapi calibrate servos --all   # find each servo's center from its mechanical
 chromapi calibrate imu            # measure the IMU board tilt, robot still on a level floor
 chromapi health                   # what is wrong with the robot, and what to do about it
 chromapi version                  # SDK, firmware and bridge protocol versions
-chromapi update                   # install the latest signed release of the SDK, then restart Chromapi
+chromapi update                   # install the latest release of the SDK, then restart Chromapi
 chromapi flash                    # flash the motherboard firmware (lay the robot down first)
 chromapi report                   # support report to attach to a message on Discord
 ```
 
 `chromapi --help` lists every command (`python -m chromapi` works too).
 
-At boot, `chromapid` (the daemon that owns the robot) and `chromapi run` (the web app, at `https://<robot-name>.local:5000`) start. Your scripts run with the app on, from the robot or a PC of its network; the page's **Rest** takes Chromapi back. `chromapi run --sim` serves the web app on your PC, on the simulation.
+At boot, `chromapid` (the daemon that owns the robot) and `chromapi run` (the web app, at `https://<robot-name>.local:5000`) start. Your scripts run with the app on, from the robot or a PC of its network. `chromapi run --sim` serves the web app on your PC, on the simulation.
 
 ## Project overview
 
