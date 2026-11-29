@@ -170,6 +170,8 @@ svg.i { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-widt
 .row .v { color: var(--muted); text-align: right; }
 a.row { cursor: pointer; }
 .row.soon { opacity: 0.45; }
+.row.badge .v::after { content: ''; display: inline-block; width: 8px; height: 8px; margin-left: 8px; border-radius: 50%;
+  vertical-align: middle; background: var(--pink); box-shadow: 0 0 6px var(--pink); }
 button.row { width: 100%; background: none; border: 0; border-bottom: 1px solid var(--line); font: inherit; text-align: left; cursor: pointer; }
 button.row:disabled { opacity: 0.45; cursor: default; }
 .log { white-space: pre-wrap; max-height: 30vh; overflow-y: auto; font-size: 0.75em; }
@@ -868,7 +870,7 @@ document.querySelectorAll('[data-power]').forEach(b => b.addEventListener('click
 }));
 socket.on('goodbye', goodbye);
 const MAINT = {
-  update_sdk: ['Update Chromapi', 'Downloads and installs the latest Chromapi release, once its signature is checked, then restarts the robot. If the release brings a newer firmware, Flash the firmware is offered next. Keep the robot switched on.'],
+  update_sdk: ['Update Chromapi', 'Downloads and installs the latest Chromapi release, then restarts the robot. Keep Chromapi switched on until the update is over. If the release brings a newer firmware, Flash the firmware is offered next.'],
   update_firmware: ['Flash the firmware', 'Installs the firmware shipped with this app. The servos go limp: keep the robot lying down and switched on until it is done.'],
   calibrate_servos: ['Calibrate the servos', 'Lift the robot so that no leg can touch anything: each joint sweeps its whole range, up to its mechanical stops. It takes a few minutes.'],
   calibrate_imu: ['Calibrate the IMU', 'Put the robot on a level floor and do not touch it for 5 seconds.'],
@@ -1364,6 +1366,8 @@ socket.on('telemetry', d => {
   }
   document.querySelector('[data-maint="update_sdk"]').disabled ||= !v.sdk_update;
   $('b-settings').classList.toggle('badge', !!(v.firmware_update || v.sdk_update));
+  document.querySelector('[data-maint="update_sdk"]').classList.toggle('badge', !!v.sdk_update);
+  document.querySelector('[data-maint="update_firmware"]').classList.toggle('badge', !!v.firmware_update);
   if (v.sdk_update && !sdkToasted) { sdkToasted = true; toast(`Chromapi ${v.sdk_update} available: Settings › Updates`); }
   if (v.firmware_update && !updateToasted) { updateToasted = true; toast(`Firmware ${v.firmware_shipped} available: Settings › Updates`); }
   $('v-sdk').textContent = d.versions.sdk;
