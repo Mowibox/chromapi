@@ -859,15 +859,21 @@ $('b-wheel-done').addEventListener('click', () => {
 $('b-wheel-default').addEventListener('click', () => {
   socket.emit('set_wheel', {emotes: null}); wheelDraft = null; showWheelDraft(); toast('Default quick wheel');
 });
-let restarting = false;  // the page reloads once the restarted robot answers again
+let restartPoll = null;
+// After a restart, reload once the robot went away and answers again (the server closes the socket on its way
+// down, and Socket.IO does not reconnect after that)
+const reloadWhenBack = () => {
+  let wentDown = false;
+  restartPoll ??= setInterval(() => fetch('/auth/state', {cache: 'no-store'})
+    .then(r => { if (r.ok && wentDown) location.reload(); }, () => { wentDown = true; }), 3000);
+};
 const goodbye = power => {
   hide();
-  restarting = power === 'reboot';
   $('goodbye-text').textContent = {reboot: 'Restarting…', shutdown: 'Powering off…'}[power];
-  $('goodbye-hint').textContent = restarting ? 'This page comes back by itself in about a minute.' : 'You can close this page.';
+  $('goodbye-hint').textContent = power === 'reboot' ? 'This page comes back by itself in about a minute.' : 'You can close this page.';
   $('goodbye').classList.add('show');
+  if (power === 'reboot') reloadWhenBack();
 };
-socket.on('connect', () => { if (restarting) location.reload(); });
 document.querySelectorAll('[data-power]').forEach(b => b.addEventListener('click', () => {
   action(b.dataset.power);
   goodbye(b.dataset.power);
