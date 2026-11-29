@@ -25,7 +25,7 @@ from chromapi.utils.health import port_users
 
 FIRMWARE_DIR = Path(__file__).resolve().parents[1] / "assets" / "firmware"
 FLASH_SCRIPT = FIRMWARE_DIR / "flash.sh"
-BOOT_TIMEOUT_S = 8.0  # [s] for the flashed firmware to answer (IMU calibration first)
+BOOT_TIMEOUT_S = 15.0  # [s] for the flashed firmware to answer (IMU calibration: up to 5 s, then the servo scan)
 SHIPPED_HEX_RE = re.compile(r"chromapi_stm32_core_v(\d+\.\d+\.\d+)\.hex")
 
 
