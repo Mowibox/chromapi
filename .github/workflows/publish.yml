@@ -1,11 +1,17 @@
-name: Publish to PyPI
+name: Release
 
-# Publish a GitHub release tagged like pyproject.toml's version (e.g. v1.0.1) to publish that version. The tag must be
-# signed by a key of deploy/allowed_signers, or robots refuse the update
+# Push a signed tag named like pyproject.toml's version to release it:
+#   git tag -s v1.2.0 -m v1.2.0 && git push origin v1.2.0     (pyproject 1.2.0)
+#   git tag -s v1.2.0-rc1 -m v1.2.0-rc1 && git push origin v1.2.0-rc1   (pyproject 1.2.0rc1: GitHub pre-release only,
+#   robots test it with `chromapi update --pre`; PyPI versions are permanent, so only final versions go there)
+# The tag must be signed by a key of deploy/allowed_signers, or robots refuse the update (so CI never tags itself).
+# CI then publishes to PyPI and creates the GitHub release (github-actions[bot]) with generated notes and the latest
+# release's os_list.json. A release with a new image: save it as a draft
+# before pushing the tag (published, it would create an unsigned tag), CI keeps it; publish it once CI is green.
 on:
-  release:
-    types: [ published ]
-  workflow_dispatch:  # to retry a failed upload: gh workflow run publish.yml --ref v<version>
+  push:
+    tags: [ "v*" ]
+  workflow_dispatch:  # to retry a failed run: gh workflow run publish.yml --ref v<version>
 
 permissions:
   contents: read
@@ -27,7 +33,7 @@ jobs:
       - name: Check the tag matches the package version
         run: |
           version=$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)
-          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+          if [ "${GITHUB_REF_NAME/-rc/rc}" != "v${version}" ]; then  # v1.2.0-rc1 <-> 1.2.0rc1
             echo "Tag ${GITHUB_REF_NAME} does not match pyproject.toml version ${version}"
             exit 1
           fi
@@ -47,6 +53,7 @@ jobs:
 
   publish:
     needs: build
+    if: ${{ !contains(github.ref_name, '-rc') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -62,8 +69,31 @@ jobs:
         with:
           skip-existing: true  # a release published again (e.g. for Zenodo) must not fail on an uploaded version
 
-  notify-site:  # regenerates the API reference of the Chroma website (deploy.yml of Mowibox/chroma)
+  github-release:
     needs: publish
+    if: ${{ !cancelled() && !failure() }}  # runs when publish is skipped (rc), not when it failed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Create the release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists (made by hand, e.g. with a new image): left as is"
+            exit 0
+          fi
+          # The Chroma site and Imager read releases/latest/download/os_list.json: carry the latest release's over
+          gh release download --pattern 'os_list.json' --dir assets
+          if [[ "$TAG" == *-rc* ]]; then flags=(--prerelease --latest=false); else flags=(--latest); fi
+          gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes "${flags[@]}" assets/os_list.json
+
+  notify-site:  # regenerates the API reference of the Chroma website (deploy.yml of Mowibox/chroma)
+    needs: [ publish, github-release ]  # skipped with publish for an rc: the site documents final versions only
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
