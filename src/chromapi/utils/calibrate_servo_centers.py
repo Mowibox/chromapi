@@ -34,6 +34,7 @@ REG_PRESENT_LOAD     = 60  # 2 bytes: bits 0-9 = duty magnitude (0-1023, 0.1% un
 
 # --- Sweep tuning (override via CLI flags if a joint false-triggers or never stalls) ---
 DEFAULT_STEP = 12                 # raw steps per sweep increment (~1 deg)
+COARSE_STEP = 36                  # ~3 deg per increment until the first load spike, then back off and DEFAULT_STEP
 DEFAULT_MARGIN = 200              # load units above the idle baseline counted as "hit a stop"
 SETTLE_S = 0.08                   # wait after each step before sampling load
 SAMPLES_PER_STEP = 3
@@ -42,16 +43,22 @@ MIN_PLAUSIBLE_RANGE_STEPS = 100   # ~9 deg; below this, something is probably wr
 MAX_SWEEP_STEPS = 400             # hard cap on increments per direction, as a last-resort guard
 
 
+# Clearances computed for Chromapi lying on its back, on a flat table (the case top is flat), and still valid
+# in the air; margins checked in MuJoCo against the table and the other legs.
 #: Each hip sweeps into its same-side neighbour: that neighbour's hip swings this far away [rad].
 NEIGHBOUR_HIP_AWAY_RAD = math.radians(65.0)
 _NEIGHBOUR = {"tl": "bl", "bl": "tl", "tr": "br", "br": "tr"}
 _AWAY_SIGN = {"tl": +1, "bl": -1, "tr": +1, "br": -1}  # sign of a hip angle pointing away from its neighbour
+#: Every leg while a hip sweeps: the swept tibia passes over the neighbouring femur (>= 5 mm) and no foot
+#: reaches the table (>= 6 mm).
+HIP_SWEEP_FEMUR_RAD = math.radians(45.0)
+HIP_SWEEP_TIBIA_RAD = math.radians(-10.0)
 #: Tibia angle while its femur sweeps toward negative (DOWN) / positive (UP) angles, set on the robot.
-TIBIA_FEMUR_DOWN_RAD = math.radians(90.0)
-TIBIA_FEMUR_UP_RAD = math.radians(-90.0)
-#: While a hip sweeps, every tibia opens this much from the rest pose: the feet rise ~45 mm and the
-#: swept leg's tibia passes over the neighbouring hip instead of brushing it.
-HIP_SWEEP_TIBIA_LIFT_RAD = math.radians(30.0)
+#: UP is folded against the tibia's own stop: at the femur's +100 deg stop the foot clears the table by ~2.5 mm.
+TIBIA_FEMUR_DOWN_RAD = math.radians(60.0)
+TIBIA_FEMUR_UP_RAD = math.radians(-99.0)
+#: Femur angle while its tibia sweeps: the foot stays away from the table at the tibia's +100 deg stop.
+TIBIA_SWEEP_FEMUR_RAD = math.radians(-30.0)
 
 
 def clearance_pose(joint: str) -> Dict[str, float]:
@@ -63,10 +70,11 @@ def clearance_pose(joint: str) -> Dict[str, float]:
         neighbour = _NEIGHBOUR[leg]
         pose[f"{neighbour}_1"] = _AWAY_SIGN[neighbour] * NEIGHBOUR_HIP_AWAY_RAD
         for any_leg in K.LEG_NAMES:
-            pose[f"{any_leg}_3"] += HIP_SWEEP_TIBIA_LIFT_RAD
+            pose[f"{any_leg}_2"], pose[f"{any_leg}_3"] = HIP_SWEEP_FEMUR_RAD, HIP_SWEEP_TIBIA_RAD
+    elif index == "2":  # its tibia: folded by _tibia_follows_femur
+        pose[f"{leg}_1"] = pose[joint] = 0.0
     else:
-        for i in ("1", "2") if index == "2" else ("1", "2", "3"):  # a femur's tibia: folded by _tibia_follows_femur
-            pose[f"{leg}_{i}"] = 0.0
+        pose[f"{leg}_1"], pose[f"{leg}_2"], pose[joint] = 0.0, TIBIA_SWEEP_FEMUR_RAD, 0.0
     return pose
 
 
@@ -91,15 +99,39 @@ def _tibia_follows_femur(bridge: BridgeClient, servos: Dict[str, Dict[str, int]]
     return before_sweep
 
 
+def _move_order(pose: Dict[str, float], current: Dict[str, float]) -> List[str]:
+    """Joints of ``pose`` in moving order: a femur rising (toward the table under the robot on its back) waits
+    for its tibia to fold, a lowering one goes first (``pose`` order), so no leg ever sticks straight up."""
+    order = list(pose)
+    for femur in [j for j in order if j.endswith("_2")]:
+        tibia = femur[:-1] + "3"
+        if tibia in order and pose[femur] > current[femur]:
+            order.remove(tibia)
+            order.insert(order.index(femur), tibia)
+    return order
+
+
 def _move_to_pose(bridge: BridgeClient, servos: Dict[str, Dict[str, int]], pose: Dict[str, float]) -> None:
     """Move every servo of ``pose`` [rad], one at a time, and hold it there."""
-    for other, angle in pose.items():
+    present: Dict[str, int] = {}
+    for other in pose:
+        step = _read_present_position(bridge, servos["id_map"][other])
+        if step is None:
+            raise RuntimeError(f"servo {servos['id_map'][other]} ({other}): not responding, cannot move it out of the way.")
+        present[other] = step
+    current = {
+        j: servos["sign"][j] * (s - STS3215_CENTER_STEP - servos["zero_offset_steps"].get(j, 0))
+        * 2.0 * math.pi / STS3215_STEPS_PER_REV
+        for j, s in present.items()
+    }
+    for other in _move_order(pose, current):
         servo_id = servos["id_map"][other]
-        present = _read_present_position(bridge, servo_id)
-        if present is None:
-            raise RuntimeError(f"servo {servo_id} ({other}): not responding, cannot move it out of the way.")
         _set_torque(bridge, servo_id, True)
-        _move_smoothly(bridge, servo_id, present, _rad_to_step(servos, other, angle))
+        target = _rad_to_step(servos, other, pose[other])
+        if abs(target - present[other]) <= DEFAULT_STEP:  # already there: no settling wait
+            _goto(bridge, servo_id, target)
+        else:
+            _move_smoothly(bridge, servo_id, present[other], target)
 
 
 @dataclass
@@ -201,9 +233,10 @@ def _sweep_to_limit(
     last_free_pos = start_step
     consecutive_hits = 0
     threshold = baseline + margin
+    increment = max(step, COARSE_STEP)  # far from the stop: big increments, until the first spike
 
     for _ in range(MAX_SWEEP_STEPS):
-        next_pos = pos + direction * step
+        next_pos = pos + direction * increment
         if next_pos <= 0 or next_pos >= STS3215_STEPS_PER_REV - 1:
             last_free_pos = _clamp_step(next_pos)
             break
@@ -232,8 +265,14 @@ def _sweep_to_limit(
             )
 
         stalled = peak_load >= threshold
-        stuck = tracking_error is not None and tracking_error > step * 2 and peak_load >= baseline + margin // 2
+        stuck = tracking_error is not None and tracking_error > increment * 2 and peak_load >= baseline + margin // 2
 
+        if (stalled or stuck) and increment > step:  # near a stop (or a jerk): back off, approach it finely
+            increment = step
+            pos = last_free_pos
+            _goto(bridge, servo_id, pos)
+            time.sleep(SETTLE_S)
+            continue
         if stalled or stuck:
             consecutive_hits += 1
             if consecutive_hits >= STALL_HITS_REQUIRED:
@@ -344,6 +383,8 @@ def main() -> None:
     existing_offsets: Dict[str, int] = config["servos"].get("zero_offset_steps", {})
 
     targets: List[str] = list(id_map) if args.all else list(dict.fromkeys(args.joint))
+    # Tibias, then femurs, then hips: each clearance pose then holds joints already calibrated (mm margins)
+    targets.sort(key=lambda j: "321".index(j[-1]))
     if not targets:
         parser.error("pass at least one --joint <name> or use --all")
     unknown = [j for j in targets if j not in id_map]
@@ -356,7 +397,7 @@ def main() -> None:
     print(f"Joints to calibrate: {targets}")
     print(
         "\n/!\\ Each joint sweeps across its ENTIRE range of motion, and the other legs move\n"
-        "    out of its way first. Lift Chromapi so no leg can touch the ground.\n"
+        "    out of its way first. Lay Chromapi on its back, on a flat table, legs in the air.\n"
     )
     if not args.yes and not _prompt_yes_no("Chromapi is clear and safe to move?"):
         print("Aborted.")

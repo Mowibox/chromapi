@@ -76,7 +76,7 @@ On the Raspberry Pi, once the [motherboard firmware](https://github.com/Mowibox/
 
 ```bash
 chromapi motors setup             # interactive: set each servo's ID, one servo at a time
-chromapi calibrate servos --all   # find each servo's center from its mechanical stops (lift the robot first)
+chromapi calibrate servos --all   # find each servo's center from its mechanical stops (robot on its back)
 chromapi calibrate imu            # measure the IMU board tilt, robot still on a level floor
 chromapi health                   # what is wrong with the robot, and what to do about it
 chromapi version                  # SDK, firmware and bridge protocol versions
@@ -149,7 +149,7 @@ If you use Chromapi in your research, please cite it as below:
   year    = {2026},
   version = {1.0.0},
   url     = {https://github.com/Mowibox/chromapi},
-  doi     = {10.5281/zenodo.24356978}
+  doi     = {10.5281/zenodo.24356978},
   howpublished = "\url{https://github.com/Mowibox/chromapi}",
 }
 ```

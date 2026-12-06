@@ -55,3 +55,34 @@ def test_a_femur_clearance_leaves_its_tibia_to_the_sweep():
         pose = cal.clearance_pose(femur)
         assert pose[femur] == 0.0 and pose[femur[:-1] + "3"] == K.REST_POSE[femur[:-1] + "3"]
     assert cal.clearance_pose("tl_3")["tl_3"] == 0.0
+
+
+def test_a_rising_femur_waits_for_its_tibia():
+    """Robot on its back: a femur rising toward the table moves after its tibia, a lowering one before it."""
+    from chromapi.utils import calibrate_servo_centers as cal
+
+    pose = {"tl_1": 0.0, "tl_2": 1.4, "tl_3": -1.7, "tr_1": 0.0, "tr_2": -0.5, "tr_3": 0.0}
+    order = cal._move_order(pose, {"tl_2": -0.5, "tr_2": 1.4})
+    assert order.index("tl_3") < order.index("tl_2")
+    assert order.index("tr_2") < order.index("tr_3")
+
+
+def test_a_sweep_approaches_the_stop_finely(monkeypatch):
+    """Big increments far from the stop, then the first spike backs off: the stop is found to one fine step."""
+    from chromapi.utils import calibrate_servo_centers as cal
+
+    monkeypatch.setattr(cal.time, "sleep", lambda s: None)
+    stop, goals = 2600, []
+
+    class Servo:
+        def write_servo_register(self, servo_id, reg, size, value):
+            goals.append(value)
+
+        def read_servo_register(self, servo_id, reg, size):
+            if reg == cal.REG_PRESENT_LOAD:
+                return 900 if goals[-1] > stop else 50
+            return min(goals[-1], stop)
+
+    found = cal._sweep_to_limit(Servo(), 1, 2048, +1, baseline=50, margin=200, step=12, verbose=False)
+    assert stop - 12 < found <= stop
+    assert len(goals) < (stop - 2048) // 12  # far fewer moves than a fine sweep all the way
