@@ -43,21 +43,14 @@ MIN_PLAUSIBLE_RANGE_STEPS = 100   # ~9 deg; below this, something is probably wr
 MAX_SWEEP_STEPS = 400             # hard cap on increments per direction, as a last-resort guard
 
 
-# Clearances computed for Chromapi lying on its back, on a flat table (the case top is flat), and still valid
-# in the air; margins checked in MuJoCo against the table and the other legs.
-#: Each hip sweeps into its same-side neighbour: that neighbour's hip swings this far away [rad].
+# Clearances computed for Chromapi lying on its back, on a flat table (since the case top is flat)
 NEIGHBOUR_HIP_AWAY_RAD = math.radians(65.0)
 _NEIGHBOUR = {"tl": "bl", "bl": "tl", "tr": "br", "br": "tr"}
 _AWAY_SIGN = {"tl": +1, "bl": -1, "tr": +1, "br": -1}  # sign of a hip angle pointing away from its neighbour
-#: Every leg while a hip sweeps: the swept tibia passes over the neighbouring femur (>= 5 mm) and no foot
-#: reaches the table (>= 6 mm).
 HIP_SWEEP_FEMUR_RAD = math.radians(45.0)
 HIP_SWEEP_TIBIA_RAD = math.radians(-10.0)
-#: Tibia angle while its femur sweeps toward negative (DOWN) / positive (UP) angles, set on the robot.
-#: UP is folded against the tibia's own stop: at the femur's +100 deg stop the foot clears the table by ~2.5 mm.
 TIBIA_FEMUR_DOWN_RAD = math.radians(60.0)
 TIBIA_FEMUR_UP_RAD = math.radians(-99.0)
-#: Femur angle while its tibia sweeps: the foot stays away from the table at the tibia's +100 deg stop.
 TIBIA_SWEEP_FEMUR_RAD = math.radians(-30.0)
 
 
