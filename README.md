@@ -147,7 +147,7 @@ If you use Chromapi in your research, please cite it as below:
   title   = {Chromapi: an open-source 12-DoF quadruped robot},
   month = nov,
   year    = {2026},
-  version = {1.0.0},
+  version = {1.1.1},
   url     = {https://github.com/Mowibox/chromapi},
   doi     = {10.5281/zenodo.24356978},
   howpublished = "\url{https://github.com/Mowibox/chromapi}",
