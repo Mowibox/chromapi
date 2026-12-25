@@ -109,6 +109,23 @@ def test_a_move_of_the_script_streams_its_targets(served):
     script.disconnect()
 
 
+def test_a_pose_replaces_the_move_of_the_script(served):
+    """No stop_move needed before rest() or a pose: the move's old targets do not come back after it."""
+
+    class HoldTl1(Move):
+        def step(self, state, command: MotorCommand, dt: float) -> None:
+            command.target_angles["tl_1"] = 0.6
+
+    script = _script(served)
+    script.play_move(HoldTl1())
+    _until(lambda: served.robot.get_current_joint_positions()["tl_1"] == 0.6)
+    script.set_joint_targets({"tl_1": 0.1}, duration=0.1, wait=True)
+    assert script.active_move is None
+    time.sleep(0.1)  # several ticks
+    assert served.robot.get_current_joint_positions()["tl_1"] == pytest.approx(0.1)
+    script.disconnect()
+
+
 def test_the_serial_port_is_handed_to_a_tool_only_lying_down(served, monkeypatch):
     """Maintenance tools: refused while standing; then the port is free until the last tool is done."""
     monkeypatch.setattr(client_module, "LOCAL", served.address)

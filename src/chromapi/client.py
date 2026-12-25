@@ -62,6 +62,12 @@ def _request(conn: Connection, name: str, *args: Any, **kwargs: Any) -> Any:
     return decode(reply["result"])
 
 
+#: Calls that move the joints: they replace the script's own move, as they replace the active one in chromapid
+_REPLACE_MOVE = frozenset({
+    "approach", "go_to_pose", "rest", "set_joint_targets", "turn", "wake_up", "walk", "walk_distance",
+})
+
+
 class RemoteChromapi:
     """The robot (or simulation) of the running chromapid, with :class:`~chromapi.chromapi.Chromapi`'s methods."""
 
@@ -158,6 +164,8 @@ class RemoteChromapi:
 
     def _call(self, name: str, *args: Any, **kwargs: Any) -> Any:
         """``name(*args, **kwargs)`` run by chromapid; its exception raised here."""
+        if name in _REPLACE_MOVE:  # else the move's thread sends its old targets once this call is over
+            self.stop_move(remote=False)
         with self._lock:
             if self._conn is None:
                 raise RuntimeError("Not connected to Chromapi: use `with Chromapi() as robot:`")
