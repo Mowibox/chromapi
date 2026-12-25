@@ -106,9 +106,9 @@ def play_wav(
     """
     try:
         import sounddevice as sd
-    except ImportError:
+    except Exception:  # not installed, or PortAudio without a sound server
         logger.warning(
-            "play_wav(%s): 'sounddevice' not installed (pip install chromapi[audio]) - "
+            "play_wav(%s): 'sounddevice' not installed (pip install chromapi[audio]) or no sound server - "
             "skipping playback",
             path,
         )
@@ -147,7 +147,7 @@ def find_output_device(name_hint: str) -> Optional[int]:
     """Return the index of the first output-capable device whose name contains ``name_hint``."""
     try:
         import sounddevice as sd
-    except ImportError:
+    except Exception:  # not installed, or PortAudio without a sound server
         return None
     try:
         devices = sd.query_devices()
@@ -207,8 +207,8 @@ class PersistentAudioOutput:
             return False
         try:
             import sounddevice as sd
-        except ImportError:
-            logger.warning("PersistentAudioOutput.start(): 'sounddevice' not installed - skipping")
+        except Exception:  # not installed, or PortAudio without a sound server
+            logger.warning("PersistentAudioOutput.start(): 'sounddevice' not installed or no sound server - skipping")
             return False
         try:
             self._stream = sd.OutputStream(
@@ -388,8 +388,8 @@ class MicStream:
         """Open the input (2 channels if the device has them, else 1) and start sending chunks."""
         try:
             import sounddevice as sd
-        except ImportError:
-            logger.warning("MicStream.start(): 'sounddevice' not installed - skipping")
+        except Exception:  # not installed, or PortAudio without a sound server
+            logger.warning("MicStream.start(): 'sounddevice' not installed or no sound server - skipping")
             return False
 
         def _callback(indata: npt.NDArray[np.float32], frames: int, time_info: object, status: object) -> None:
