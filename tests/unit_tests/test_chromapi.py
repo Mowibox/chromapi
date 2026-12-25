@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for Chromapi's control loop targets, on a fake backend (no serial port)."""
 
+import sys
 import threading
 import time
 
 from chromapi.chromapi import Chromapi, RobotState
 from chromapi.kinematics import kromatics as K
+from chromapi.media.audio import MicStream, PersistentAudioOutput, find_output_device, play_wav
 
 
 class FakeBackend:
@@ -109,3 +111,15 @@ def test_no_target_reaches_limp_servos():
     backend.set_torque_enabled(False)
     backend.send_joint_targets(pose)
     assert bridge.sent == [("torque", True), "targets", ("torque", False)]
+
+
+def test_connect_without_a_sound_server(tmp_path, monkeypatch):
+    """PortAudio failing as soon as sounddevice is imported (Ubuntu 26.04 without PulseAudio): no sound, no crash."""
+    (tmp_path / "sounddevice.py").write_text("raise Exception('PulseAudio_Initialize: Can\\'t connect to server')\n")
+    monkeypatch.syspath_prepend(tmp_path)
+    monkeypatch.delitem(sys.modules, "sounddevice", raising=False)
+    robot = _robot(FakeBackend({j: 0.3 for j in K.JOINT_NAMES}))
+    assert robot.connect()
+    robot.disconnect()
+    assert play_wav("any.wav") is False and find_output_device("any") is None
+    assert PersistentAudioOutput().start() is False and MicStream(lambda chunk: None).start() is False

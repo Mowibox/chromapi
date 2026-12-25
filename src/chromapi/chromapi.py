@@ -836,7 +836,7 @@ class Chromapi:
         for module in ("sounddevice", "chromapi.media.audio", "chromapi.locomotion.gait"):
             try:
                 __import__(module)
-            except (ImportError, OSError):
+            except Exception:  # sounddevice raises its own PortAudioError without a sound server
                 pass
 
         self._connected = True
